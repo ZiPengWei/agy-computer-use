@@ -1148,6 +1148,16 @@ pub fn button_event_types(button: &str) -> Result<(u32, u32, u32, u32), String> 
     }
 }
 
+pub fn modifiers_to_cg_flags(modifiers: &[String]) -> u64 {
+    let mut flags = 0u64;
+    for m in modifiers {
+        if let Some(f) = modifier_flag_for_name(m) {
+            flags |= f;
+        }
+    }
+    flags
+}
+
 pub fn post_mouse_to_pid(
     pid: u32,
     window_id: u64,
@@ -1156,6 +1166,7 @@ pub fn post_mouse_to_pid(
     gy: f64,
     cg_button: u32,
     click_state: i64,
+    flags: u64,
 ) {
     if pid == 0 {
         return;
@@ -1164,6 +1175,9 @@ pub fn post_mouse_to_pid(
         let ev = CGEventCreateMouseEvent(ptr::null(), event_type, CGPoint { x: gx, y: gy }, cg_button);
         if ev.is_null() {
             return;
+        }
+        if flags != 0 {
+            CGEventSetFlags(ev, flags);
         }
         if click_state > 0 {
             CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_state);
@@ -1181,11 +1195,21 @@ pub fn post_mouse_to_pid(
     }
 }
 
-pub fn post_physical_mouse(event_type: u32, gx: f64, gy: f64, cg_button: u32, click_state: i64) {
+pub fn post_physical_mouse(
+    event_type: u32,
+    gx: f64,
+    gy: f64,
+    cg_button: u32,
+    click_state: i64,
+    flags: u64,
+) {
     unsafe {
         let ev = CGEventCreateMouseEvent(ptr::null(), event_type, CGPoint { x: gx, y: gy }, cg_button);
         if ev.is_null() {
             return;
+        }
+        if flags != 0 {
+            CGEventSetFlags(ev, flags);
         }
         if click_state > 0 {
             CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_state);
@@ -1195,11 +1219,19 @@ pub fn post_physical_mouse(event_type: u32, gx: f64, gy: f64, cg_button: u32, cl
     }
 }
 
-pub fn post_scroll_to_pid(pid: u32, window_id: u64, gx: f64, gy: f64, clicks: i32, horizontal: i32) {
+pub fn post_scroll_to_pid(
+    pid: u32,
+    window_id: u64,
+    gx: f64,
+    gy: f64,
+    clicks: i32,
+    horizontal: i32,
+    flags: u64,
+) {
     if pid == 0 {
         return;
     }
-    post_mouse_to_pid(pid, window_id, K_CG_EVENT_MOUSE_MOVED, gx, gy, K_CG_MOUSE_BUTTON_LEFT, 0);
+    post_mouse_to_pid(pid, window_id, K_CG_EVENT_MOUSE_MOVED, gx, gy, K_CG_MOUSE_BUTTON_LEFT, 0, flags);
     unsafe {
         let ev = CGEventCreateScrollWheelEvent(
             ptr::null(),
@@ -1209,13 +1241,16 @@ pub fn post_scroll_to_pid(pid: u32, window_id: u64, gx: f64, gy: f64, clicks: i3
             horizontal,
         );
         if !ev.is_null() {
+            if flags != 0 {
+                CGEventSetFlags(ev, flags);
+            }
             CGEventPostToPid(pid as i32, ev);
             CFRelease(ev as CFTypeRef);
         }
     }
 }
 
-pub fn post_physical_scroll(clicks: i32, horizontal: i32) {
+pub fn post_physical_scroll(clicks: i32, horizontal: i32, flags: u64) {
     unsafe {
         let ev = CGEventCreateScrollWheelEvent(
             ptr::null(),
@@ -1225,10 +1260,35 @@ pub fn post_physical_scroll(clicks: i32, horizontal: i32) {
             horizontal,
         );
         if !ev.is_null() {
+            if flags != 0 {
+                CGEventSetFlags(ev, flags);
+            }
             CGEventPost(K_CG_HID_EVENT_TAP, ev);
             CFRelease(ev as CFTypeRef);
         }
     }
+}
+
+pub fn post_key_hold(
+    pid: u32,
+    key: &str,
+    down: bool,
+    flags: u64,
+    use_physical: bool,
+) -> Result<(), String> {
+    let code = keycode_for_name(key)
+        .ok_or_else(|| format!("Unsupported key name on macOS: {key}"))?;
+    let eff_flags = if down {
+        flags | modifier_flag_for_name(key).unwrap_or(0)
+    } else {
+        flags
+    };
+    if use_physical || pid == 0 {
+        post_physical_key(code, down, eff_flags, None);
+    } else {
+        post_key_to_pid(pid, code, down, eff_flags, None);
+    }
+    Ok(())
 }
 
 pub fn post_key_to_pid(pid: u32, keycode: u16, key_down: bool, flags: u64, unicode_char: Option<char>) {

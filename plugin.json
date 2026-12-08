@@ -1,8 +1,8 @@
 {
   "name": "computer-use",
   "displayName": "Computer Use",
-  "version": "2.0.0",
-  "description": "跨平台（macOS / Windows）纯 Rust 零依赖极速省 Token & 后台无抢占桌面直控插件：无需安装 Python 或 Rust，解压即用；支持原生控件树检查、系统离线中英文 OCR 找字点击、纯 Rust 图标匹配与 Set-of-Marks 标注、声明式多步批处理与内嵌 Rhai 脚本沙箱；不移动用户物理鼠标、不抢前台焦点，支持多应用同时协同与窗口 Z 轴跟随控制标识。",
+  "version": "2.1.0",
+  "description": "跨平台（macOS / Windows）纯 Rust 零依赖极速省 Token & 后台无抢占桌面直控与画板绘图插件：无需安装 Python 或 Rust，解压即用；支持原生控件树检查、系统离线中英文 OCR 找字点击、坐标网格标尺（annotate_grid）、多点连续笔触/曲线/几何绘制（desktop_draw）与修饰键伴随拖拽；不移动用户物理鼠标、不抢前台焦点，支持多应用同时协同与窗口 Z 轴跟随控制标识。",
   "logo": "assets/logo.png",
   "homepage": "https://github.com/ZiPengWei/agy-computer-use",
   "repository": "https://github.com/ZiPengWei/agy-computer-use",

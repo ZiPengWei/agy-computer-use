@@ -3,7 +3,7 @@
   <h1>Computer Use</h1>
   <p><strong>Cross-Platform Pure-Rust Zero-Dependency Desktop Control Plugin for Antigravity</strong></p>
   <p>No Python · No Rust Required · No Browser Sandbox · Zero External API Keys · Native macOS &amp; Windows</p>
-  <p>v2.0.0 | Pure Rust Native Binary | MIT License | Antigravity 2.0+ | macOS (arm64/x64) &amp; Windows (x64)</p>
+  <p>v2.1.0 | Pure Rust Native Binary | MIT License | Antigravity 2.0+ | macOS (arm64/x64) &amp; Windows (x64)</p>
   <p><a href="README.md">简体中文</a> | <strong>English</strong></p>
   <p>
     <a href="#option-1-one-prompt-agent-auto-install-recommended">Agent Auto-Install</a> |
@@ -86,7 +86,7 @@ No client restart is needed. **Computer Use** appears immediately in the Antigra
 
 ## Built-in MCP Tools & Capabilities
 
-When enabled, the plugin exposes the `computer-use` skill and the Pure-Rust Stdio MCP server `computer-use` (**10 tools**):
+When enabled, the plugin exposes the `computer-use` skill and the Pure-Rust Stdio MCP server `computer-use` (**11 tools**):
 
 | Tool | Description |
 | :--- | :--- |
@@ -96,14 +96,16 @@ When enabled, the plugin exposes the `computer-use` skill and the Pure-Rust Stdi
 | `desktop_find_text` | **Zero image tokens**: hybrid AX/UIA (~15ms) + native offline OCR text search (supports `\|` OR queries) |
 | `desktop_click_text` | **Zero image tokens**: locate UI text and click in the background in 1 round-trip (zero physical mouse hijack) |
 | `desktop_wait_text` | **Zero image tokens**: poll locally until target UI text appears |
-| `desktop_screenshot` | Capture desktop, region, or occluded app window (~110ms) with optional `annotate_som=true` Set-of-Marks & `skip_if_unchanged=true` dedup |
-| `desktop_batch` | Execute a multi-step declarative JSON sequence of desktop & multi-app actions in one round-trip |
-| `desktop_exec` | Run embedded **Rhai** scripts in a persistent `session_id` with `app()`, `click_text()`, `log()`, `display()` — zero Python required |
+| `desktop_screenshot` | Capture desktop, region, or occluded app window (~110ms) with optional `annotate_som=true` Set-of-Marks, `annotate_grid=true` **logical coordinate ruler grid**, & `skip_if_unchanged=true` dedup |
+| `desktop_draw` | **Canvas & Whiteboard Drawing**: zero-bow multi-point strokes, Catmull-Rom smooth curves, lines/rects/rounded rects/circles/ellipses/arrows, and modifier-constrained `drag_box` (`Shift`/`Alt`/`Space`) |
+| `desktop_batch` | Execute a multi-step declarative JSON sequence of desktop, canvas drawing, & multi-app actions in one round-trip |
+| `desktop_exec` | Run embedded **Rhai** scripts in a persistent `session_id` with `app()`, `click_text()`, `draw_path()`, `screenshot_grid()`, `log()`, `display()` — zero Python required |
 | `desktop_close_session` | Clear and close a persistent desktop session and its HUD overlays |
 
 ### Key Highlights
 - **100% Pure Rust, Zero Runtime Dependencies**: One native binary powers the MCP server, 60 FPS native HUD overlay daemon, and CLI — millisecond startup, minimal footprint, zero Python or `.venv` setup errors.
-- **Zero-Screenshot Semantic Grounding (5–15× Faster, 80%–95% Fewer Tokens)**: Direct native accessibility tree scanning (macOS `AXUIElement` / Windows `EnumChildWindows`), zero-dependency OS offline Chinese/English OCR (macOS Apple `Vision.framework` ~60ms warm; Windows 10/11 native WinRT `OcrEngine`), pure-Rust coarse-to-fine ZNCC icon template matching, frame-diff dedup, and built-in bitmap Set-of-Marks `[1][2]` overlays.
+- **Zero-Screenshot Semantic Grounding (5–15× Faster, 80%–95% Fewer Tokens)**: Direct native accessibility tree scanning (macOS `AXUIElement` / Windows `EnumChildWindows`), zero-dependency OS offline Chinese/English OCR (macOS Apple `Vision.framework` ~51ms warm; Windows 10/11 native WinRT `OcrEngine`), pure-Rust coarse-to-fine ZNCC icon template matching, frame-diff dedup, and built-in bitmap Set-of-Marks `[1][2]` overlays.
+- **Designer Canvas & Whiteboard Suite**: Overlay Retina/DPI-aware logical coordinate grids (`annotate_grid=true`) on blank artboards, draw multi-point strokes, Catmull-Rom smooth curves, geometric shapes, arrows, and modifier-held drags/zooms (`Shift+drag`, `Alt+drag`, `Space+drag` pan, `Cmd/Ctrl+scroll` zoom) with guaranteed modifier release.
 - **Zero Physical Mouse Hijack & Non-Intrusive Background Control**: By default, AI never moves your real physical cursor, never steals foreground focus (`open -g -a` / `start /min`), and never clobbers your clipboard — keep working in any foreground app while AI controls target apps in the background.
 - **Window-Scoped Simulated AI Cursor & True Z-Order Layering**: Each controlled app gets its own in-window 60 FPS simulated AI cursor (strictly clipped inside window bounds), glowing border, and top-left pill badge anchored directly above that specific window (`NSNormalWindowLevel` + `orderWindow:relativeTo:` on macOS; non-topmost `SetWindowPos` on Windows). Covered apps keep their HUD underneath foreground windows.
 - **Simultaneous Multi-App Collaboration & Capture Isolation**: Distinct color-coded collaborative badges (`● 协同控制 [1/2] · ...`), isolated occluded window capture, and OS screenshot exclusion (`NSWindowSharingNone` / `WDA_EXCLUDEFROMCAPTURE`).

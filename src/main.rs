@@ -54,12 +54,12 @@ fn main() {
         }
         "cli" => cli::run_cli(&args[2..]),
         "-V" | "--version" => {
-            println!("computer-use 2.0.0");
+            println!("computer-use 2.1.0");
             Ok(())
         }
         "-h" | "--help" => {
             println!(
-                "computer-use 2.0.0 (Pure-Rust Native Desktop Automation Engine)\n\n\
+                "computer-use 2.1.0 (Pure-Rust Native Desktop Automation & Canvas Engine)\n\n\
                  Usage:\n  \
                    computer-use [mcp]                         Start JSON-RPC 2.0 Stdio MCP server (default)\n  \
                    computer-use hud [--host H] [--port P]     Start native Z-ordered multi-app HUD daemon\n  \

@@ -9,7 +9,10 @@ use crate::controller::DesktopController;
 use crate::hud_client::{hud_log_path, read_hud_pid, stop_hud_daemon};
 use crate::script_engine::{execute_batch, SessionManager};
 use crate::types::current_platform_name;
-use crate::vision_tools::{compute_frame_diff, draw_set_of_marks, find_icon_template};
+use crate::vision_tools::{
+    catmull_rom_subdivide, compute_frame_diff, draw_coordinate_grid, draw_set_of_marks,
+    find_icon_template, generate_shape_strokes,
+};
 
 fn arg_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.windows(2)
@@ -24,13 +27,13 @@ fn has_flag(args: &[String], flag: &str) -> bool {
 pub fn run_cli(args: &[String]) -> Result<(), String> {
     if args.is_empty() || has_flag(args, "-h") || has_flag(args, "--help") {
         println!(
-            "computer-use cli v2.0.0\n\nSubcommands:\n  \
+            "computer-use cli v2.1.0\n\nSubcommands:\n  \
              permissions [--request]\n  \
              windows [--all]\n  \
              inspect --app <NAME> [--max N] [--static] [--ocr]\n  \
              find-text --app <NAME> --query <Q> [--exact] [--no-fuzzy] [--no-ocr]\n  \
              click-text --app <NAME> --query <Q> [--button left|right] [--clicks N] [--occurrence I] [--no-hud]\n  \
-             screenshot [--app <NAME>] [--window-id ID] [--out <PATH>] [--som]\n  \
+             screenshot [--app <NAME>] [--window-id ID] [--out <PATH>] [--som] [--grid] [--grid-step N]\n  \
              stop-hud\n  \
              verify"
         );
@@ -49,7 +52,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             let front = ctrl.active_app();
             let out = json!({
                 "platform": current_platform_name(),
-                "version": "2.0.0",
+                "version": "2.1.0",
                 "permissions": perms,
                 "screen_size": { "width": sw, "height": sh },
                 "active_app": front
@@ -115,28 +118,44 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             let ctrl = DesktopController::new(false);
             let out_path = PathBuf::from(arg_val(rest, "--out").unwrap_or("screenshot.png"));
             let som = has_flag(rest, "--som");
-            let img = if let Some(app) = arg_val(rest, "--app") {
+            let grid = has_flag(rest, "--grid");
+            let grid_step = arg_val(rest, "--grid-step")
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(100);
+            let (mut img, logical) = if let Some(app) = arg_val(rest, "--app") {
                 let mut target = ctrl.app(app, false, true)?;
                 let raw = target.screenshot()?;
-                if som {
+                let log_sz = Some((target.bounds.width, target.bounds.height));
+                let im = if som {
                     let els = target.elements(120, false);
-                    draw_set_of_marks(&raw, &els, Some((target.bounds.width, target.bounds.height)))
+                    draw_set_of_marks(&raw, &els, log_sz)
                 } else {
                     raw
-                }
+                };
+                (im, log_sz)
             } else if let Some(wid_s) = arg_val(rest, "--window-id") {
                 let wid = wid_s.parse::<u64>().map_err(|_| "Invalid --window-id")?;
-                ctrl.screenshot_window(wid)?
+                let im = ctrl.screenshot_window(wid)?;
+                let log_sz = ctrl
+                    .list_windows(false)
+                    .into_iter()
+                    .find(|w| w.window_id == wid)
+                    .map(|w| (w.bounds.width, w.bounds.height));
+                (im, log_sz)
             } else {
-                ctrl.screenshot(None)?
+                (ctrl.screenshot(None)?, Some(ctrl.screen_size()))
             };
+            if grid {
+                img = draw_coordinate_grid(&img, logical, grid_step);
+            }
             img.save(&out_path)
                 .map_err(|e| format!("Failed to save {}: {e}", out_path.display()))?;
             println!(
-                "Saved {} ({}x{})",
+                "Saved {} ({}x{}, grid={})",
                 out_path.display(),
                 img.width(),
-                img.height()
+                img.height(),
+                grid
             );
             Ok(())
         }
@@ -151,7 +170,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
 }
 
 fn run_live_verify() -> Result<(), String> {
-    println!("=== computer-use v2.0.0 Pure-Rust Live Desktop Verification ===");
+    println!("=== computer-use v2.1.0 Pure-Rust Live Desktop Verification ===");
     let _ = stop_hud_daemon();
     let log_file = hud_log_path();
     if log_file.exists() {
@@ -322,12 +341,43 @@ fn run_live_verify() -> Result<(), String> {
         best_icon.score
     );
 
-    // 7. Embedded Rhai scripting multi-turn persistence + live AppHandle
+    // 7. Canvas & Whiteboard Suite: coordinate grid, curve/shape geometry, and live window-clamped stroke
+    let grid_img = draw_coordinate_grid(&shot, Some((calc.bounds.width, calc.bounds.height)), 50);
+    if grid_img.width() != shot.width() || grid_img.height() != shot.height() {
+        return Err("Coordinate grid output dimensions mismatch".into());
+    }
+    let grid_diff = compute_frame_diff(&shot, &grid_img);
+    if grid_diff <= 0.05 {
+        return Err(format!("Coordinate grid overlay was not visibly rendered (diff={grid_diff}%)"));
+    }
+    let rect_s = generate_shape_strokes("rect", &json!({ "x": 30, "y": 40, "width": 60, "height": 40 }))?;
+    let circ_s = generate_shape_strokes("circle", &json!({ "cx": 80, "cy": 80, "radius": 25 }))?;
+    let arr_s = generate_shape_strokes("arrow", &json!({ "from": [20, 40], "to": [100, 80] }))?;
+    let curve_s = catmull_rom_subdivide(&[(20.0, 50.0), (60.0, 30.0), (100.0, 70.0), (140.0, 50.0)], false, 8);
+    if rect_s[0].len() != 5 || circ_s[0].len() != 37 || arr_s.len() != 2 || curve_s.len() < 20 {
+        return Err("Shape/curve stroke generator vertex counts unexpected".into());
+    }
+    let stroke_samples = calc.draw_strokes(
+        &[vec![(40.0, 55.0), (120.0, 55.0), (120.0, 85.0)]],
+        0.16,
+        "left",
+        &["shift".to_string()],
+        None,
+    )?;
+    if stroke_samples < 4 {
+        return Err(format!("Expected >=4 draw_strokes drag samples, got {stroke_samples}"));
+    }
+    println!(
+        "[PASS] Canvas & Whiteboard suite: grid_diff={grid_diff:.3}%, shapes(rect=5,circle=37,arrow=2,curve={}), live shift+stroke samples={stroke_samples}",
+        curve_s.len()
+    );
+
+    // 8. Embedded Rhai scripting multi-turn persistence + live AppHandle + screenshot_grid
     let sm = SessionManager::new();
     let _ = sm.exec("verify_sess", "let a = 40; let b = 2;", false)?;
     let r2 = sm.exec(
         "verify_sess",
-        &format!("let w = app(\"{calc_name}\"); print(w.info().owner); a + b"),
+        &format!("let w = app(\"{calc_name}\"); let g = w.screenshot_grid(50); print(w.info().owner + \" grid=\" + g.width()); a + b"),
         false,
     )?;
     if r2.result.as_deref() != Some("42") {

@@ -3,7 +3,7 @@
   <h1>Computer Use</h1>
   <p><strong>Antigravity（反重力）跨平台纯 Rust 零依赖本机桌面直控插件</strong></p>
   <p>无需 Python · 无需 Rust · 无浏览器沙盒隔离 · 零外部 API 依赖 · 原生支持 macOS 与 Windows</p>
-  <p>v2.0.0 | Pure Rust Native Binary | MIT License | Antigravity 2.0+ | macOS (arm64/x64) &amp; Windows (x64)</p>
+  <p>v2.1.0 | Pure Rust Native Binary | MIT License | Antigravity 2.0+ | macOS (arm64/x64) &amp; Windows (x64)</p>
   <p><strong>简体中文</strong> | <a href="README_EN.md">English</a></p>
   <p>
     <a href="#方式一发给-agent-一句话自动安装推荐">Agent 一键安装</a> |
@@ -86,7 +86,7 @@
 
 ## 核心能力与内置 MCP 工具
 
-安装并启用插件后，Antigravity 会自动加载内置技能 `computer-use` 与纯 Rust 原生本地 Stdio MCP 服务 `computer-use`（共 **10 个工具**）：
+安装并启用插件后，Antigravity 会自动加载内置技能 `computer-use` 与纯 Rust 原生本地 Stdio MCP 服务 `computer-use`（共 **11 个工具**）：
 
 | 工具名 | 作用说明 |
 | :--- | :--- |
@@ -96,14 +96,16 @@
 | `desktop_find_text` | **零图像 Token** 混合搜索窗口文字（支持 `\|` 或查询）：先查控件树（~15ms），未命中自动调用系统离线中英文 OCR |
 | `desktop_click_text` | **零图像 Token** 一轮完成找字 + 后台无抢占点击（不移动用户物理鼠标、不抢前台焦点，带窗口内模拟 AI 光标） |
 | `desktop_wait_text` | **零图像 Token** 本地轮询等待指定文字出现（如 `"已完成\|失败"`） |
-| `desktop_screenshot` | 按需截取整个桌面、区域或后台单窗口（~110ms），支持 `annotate_som=true` 编号标注与 `skip_if_unchanged=true` 帧差去重 |
-| `desktop_batch` | **一轮多步编排**：通过声明式 JSON 数组一次连续执行多个桌面动作或跨 App 协同步骤 |
-| `desktop_exec` | **纯 Rust 内嵌 Rhai 脚本沙箱**：持久会话（`session_id`）保留变量与多应用句柄（`app()`、`click_text()`、`display()` 等），零 Python 依赖 |
+| `desktop_screenshot` | 按需截取整个桌面、区域或后台单窗口（~110ms），支持 `annotate_som=true` 编号标注、`annotate_grid=true` **画板坐标网格标尺**与 `skip_if_unchanged=true` 帧差去重 |
+| `desktop_draw` | **设计师画板/白板绘图**：无弧度多点连续笔触、Catmull-Rom 平滑曲线、矩形/圆角矩形/圆/椭圆/箭头，及带修饰键（`Shift`/`Alt`/`Space`）的矢量框选拖拽 |
+| `desktop_batch` | **一轮多步编排**：通过声明式 JSON 数组一次连续执行多个桌面动作、画板绘制或跨 App 协同步骤 |
+| `desktop_exec` | **纯 Rust 内嵌 Rhai 脚本沙箱**：持久会话（`session_id`）保留变量与多应用句柄（`app()`、`click_text()`、`draw_path()`、`screenshot_grid()`、`display()` 等），零 Python 依赖 |
 | `desktop_close_session` | 关闭并清理指定的持久桌面会话与悬浮控制层 |
 
 ### 关键特性
 - **100% 纯 Rust 零环境依赖**：单一原生可执行程序同时承担 MCP Server、原生 60 FPS HUD 守护进程与 CLI，启动毫秒级、内存极低，彻底消除 Python 版本冲突、`.venv` 损坏与依赖安装失败问题。
-- **免截图零图语义定位（提速 5~15×、省 80%~95% Token）**：直连系统原生无障碍 API（macOS `AXUIElement` / Windows `EnumChildWindows`）+ 系统原生离线中英文 OCR（macOS Apple `Vision.framework` 神经引擎热调用 ~60ms；Windows 10/11 原生 WinRT `OcrEngine`）+ 纯 Rust 粗到精 ZNCC 图标模板匹配 + 帧差去重与内置像素字体 Set-of-Marks `[1][2]` 标注。
+- **免截图零图语义定位（提速 5~15×、省 80%~95% Token）**：直连系统原生无障碍 API（macOS `AXUIElement` / Windows `EnumChildWindows`）+ 系统原生离线中英文 OCR（macOS Apple `Vision.framework` 神经引擎热调用 ~51ms；Windows 10/11 原生 WinRT `OcrEngine`）+ 纯 Rust 粗到精 ZNCC 图标模板匹配 + 帧差去重与内置像素字体 Set-of-Marks `[1][2]` 标注。
+- **设计师画板与白板绘图增强套件**：在无文字画布上可通过 `annotate_grid=true` 叠加自适应 Retina/高 DPI 的逻辑坐标网格标尺，配合 `desktop_draw` 实现无弧度直线、多点折线、Catmull-Rom 自由平滑曲线、正圆/椭圆/箭头，以及 `Shift+拖拽`（正圆/正方形）、`Space+拖拽`（抓手平移）、`Cmd/Ctrl+滚轮`（缩放画布）等修饰键伴随操作。
 - **零物理鼠标抢占 & 后台无干扰直控**：默认不移动用户的真实物理鼠标、不抢前台窗口焦点、也不覆盖系统剪贴板（后台启动 `open -g -a` / `start /min`），您在看网页、写代码或聊微信时，AI 可在后台静默操控目标应用。
 - **窗口内限定模拟鼠标 + 精准 Z 轴层级跟随**：每个受控 App 拥有独立的窗口内 60 FPS 平滑模拟 AI 光标（严格裁剪在对应 App 窗口内部）、发光高亮边框与左上角 `● 正在控制 · <应用名>` 胶囊标识；悬浮层绑定在目标窗口正上方（macOS `NSNormalWindowLevel` + `orderWindow:relativeTo:` / Windows 非置顶 `SetWindowPos`），当您用其他窗口盖住受控 App 时，光框、模拟鼠标与胶囊自然被压在底层，绝不漂浮遮挡前台应用。
 - **多 App 同时协同控制 & 系统级截屏隔离**：支持多个应用同时协同操控并展示彩色协同徽标（`● 协同控制 [1/2] · ...`）；悬浮层自动从截屏中隔离（macOS `NSWindowSharingNone` / Windows `WDA_EXCLUDEFROMCAPTURE`）。

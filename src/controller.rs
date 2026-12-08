@@ -132,14 +132,16 @@ mod plat {
         gy: f64,
         dragging: bool,
         button: &str,
+        modifiers: &[String],
         use_physical: bool,
     ) -> Result<(), String> {
         let (_, _, drag_ev, cg_btn) = ax::button_event_types(button)?;
         let ev_type = if dragging { drag_ev } else { 5u32 }; // kCGEventMouseMoved = 5
+        let flags = ax::modifiers_to_cg_flags(modifiers);
         if use_physical || pid == 0 {
-            ax::post_physical_mouse(ev_type, gx, gy, cg_btn, 0);
+            ax::post_physical_mouse(ev_type, gx, gy, cg_btn, 0, flags);
         } else {
-            ax::post_mouse_to_pid(pid, window_id, ev_type, gx, gy, cg_btn, 0);
+            ax::post_mouse_to_pid(pid, window_id, ev_type, gx, gy, cg_btn, 0, flags);
         }
         Ok(())
     }
@@ -153,20 +155,22 @@ mod plat {
         clicks: u32,
         interval_ms: u64,
         bounds: Option<Bounds>,
+        modifiers: &[String],
         use_physical: bool,
     ) -> Result<(), String> {
         let (down_ev, up_ev, _, cg_btn) = ax::button_event_types(button)?;
         let count = clicks.max(1);
+        let flags = ax::modifiers_to_cg_flags(modifiers);
 
         if !use_physical && pid > 0 {
-            if ax::ax_click_in_window(pid, window_id, gx, gy, button, count, bounds) {
+            if flags == 0 && ax::ax_click_in_window(pid, window_id, gx, gy, button, count, bounds) {
                 return Ok(());
             }
             for i in 0..count {
                 let state = (i + 1) as i64;
-                ax::post_mouse_to_pid(pid, window_id, down_ev, gx, gy, cg_btn, state);
+                ax::post_mouse_to_pid(pid, window_id, down_ev, gx, gy, cg_btn, state, flags);
                 thread::sleep(Duration::from_millis(22));
-                ax::post_mouse_to_pid(pid, window_id, up_ev, gx, gy, cg_btn, state);
+                ax::post_mouse_to_pid(pid, window_id, up_ev, gx, gy, cg_btn, state, flags);
                 if i + 1 < count {
                     thread::sleep(Duration::from_millis(interval_ms));
                 }
@@ -176,9 +180,9 @@ mod plat {
 
         for i in 0..count {
             let state = (i + 1) as i64;
-            ax::post_physical_mouse(down_ev, gx, gy, cg_btn, state);
+            ax::post_physical_mouse(down_ev, gx, gy, cg_btn, state, flags);
             thread::sleep(Duration::from_millis(22));
-            ax::post_physical_mouse(up_ev, gx, gy, cg_btn, state);
+            ax::post_physical_mouse(up_ev, gx, gy, cg_btn, state, flags);
             if i + 1 < count {
                 thread::sleep(Duration::from_millis(interval_ms));
             }
@@ -193,14 +197,16 @@ mod plat {
         gy: f64,
         button: &str,
         down: bool,
+        modifiers: &[String],
         use_physical: bool,
     ) -> Result<(), String> {
         let (down_ev, up_ev, _, cg_btn) = ax::button_event_types(button)?;
         let ev = if down { down_ev } else { up_ev };
+        let flags = ax::modifiers_to_cg_flags(modifiers);
         if use_physical || pid == 0 {
-            ax::post_physical_mouse(ev, gx, gy, cg_btn, 1);
+            ax::post_physical_mouse(ev, gx, gy, cg_btn, 1, flags);
         } else {
-            ax::post_mouse_to_pid(pid, window_id, ev, gx, gy, cg_btn, 1);
+            ax::post_mouse_to_pid(pid, window_id, ev, gx, gy, cg_btn, 1, flags);
         }
         Ok(())
     }
@@ -212,13 +218,25 @@ mod plat {
         gy: f64,
         clicks: i32,
         horizontal: i32,
+        modifiers: &[String],
         use_physical: bool,
     ) {
+        let flags = ax::modifiers_to_cg_flags(modifiers);
         if use_physical || pid == 0 {
-            ax::post_physical_scroll(clicks, horizontal);
+            ax::post_physical_scroll(clicks, horizontal, flags);
         } else {
-            ax::post_scroll_to_pid(pid, window_id, gx, gy, clicks, horizontal);
+            ax::post_scroll_to_pid(pid, window_id, gx, gy, clicks, horizontal, flags);
         }
+    }
+
+    pub fn post_key_hold(
+        pid: u32,
+        _window_id: u64,
+        key: &str,
+        down: bool,
+        use_physical: bool,
+    ) -> Result<(), String> {
+        ax::post_key_hold(pid, key, down, 0, use_physical)
     }
 
     pub fn post_key_press(
@@ -443,9 +461,11 @@ mod plat {
         gy: f64,
         dragging: bool,
         button: &str,
+        modifiers: &[String],
         use_physical: bool,
     ) -> Result<(), String> {
-        windows::post_move_in_window(window_id, gx, gy, dragging, button, use_physical)
+        let mk_mods = windows::modifiers_to_mk_flags(modifiers);
+        windows::post_move_in_window(window_id, gx, gy, dragging, button, mk_mods, use_physical)
     }
 
     pub fn post_click(
@@ -457,9 +477,20 @@ mod plat {
         clicks: u32,
         interval_ms: u64,
         _bounds: Option<Bounds>,
+        modifiers: &[String],
         use_physical: bool,
     ) -> Result<(), String> {
-        windows::post_click_in_window(window_id, gx, gy, button, clicks, interval_ms, use_physical)
+        let mk_mods = windows::modifiers_to_mk_flags(modifiers);
+        windows::post_click_in_window(
+            window_id,
+            gx,
+            gy,
+            button,
+            clicks,
+            interval_ms,
+            mk_mods,
+            use_physical,
+        )
     }
 
     pub fn post_mouse_down_up(
@@ -469,9 +500,11 @@ mod plat {
         gy: f64,
         button: &str,
         down: bool,
+        modifiers: &[String],
         use_physical: bool,
     ) -> Result<(), String> {
-        windows::post_mouse_down_up(window_id, gx, gy, button, down, use_physical)
+        let mk_mods = windows::modifiers_to_mk_flags(modifiers);
+        windows::post_mouse_down_up(window_id, gx, gy, button, down, mk_mods, use_physical)
     }
 
     pub fn post_scroll(
@@ -481,9 +514,21 @@ mod plat {
         gy: f64,
         clicks: i32,
         horizontal: i32,
+        modifiers: &[String],
         use_physical: bool,
     ) {
-        windows::post_scroll_in_window(window_id, gx, gy, clicks, horizontal, use_physical)
+        let mk_mods = windows::modifiers_to_mk_flags(modifiers);
+        windows::post_scroll_in_window(window_id, gx, gy, clicks, horizontal, mk_mods, use_physical)
+    }
+
+    pub fn post_key_hold(
+        _pid: u32,
+        window_id: u64,
+        key: &str,
+        down: bool,
+        use_physical: bool,
+    ) -> Result<(), String> {
+        windows::post_key_hold(window_id, key, down, use_physical)
     }
 
     pub fn post_key_press(
@@ -535,6 +580,40 @@ mod plat {
             use_physical,
         )
     }
+}
+
+fn with_held_keys<T, F: FnOnce() -> Result<T, String>>(
+    pid: u32,
+    window_id: u64,
+    keys: &[String],
+    use_physical: bool,
+    f: F,
+) -> Result<T, String> {
+    let mut pressed: Vec<&str> = Vec::new();
+    for k in keys {
+        let kt = k.trim();
+        if kt.is_empty() {
+            continue;
+        }
+        if let Err(e) = plat::post_key_hold(pid, window_id, kt, true, use_physical) {
+            for pk in pressed.iter().rev() {
+                let _ = plat::post_key_hold(pid, window_id, pk, false, use_physical);
+            }
+            return Err(e);
+        }
+        pressed.push(kt);
+    }
+    if !pressed.is_empty() {
+        thread::sleep(Duration::from_millis(16));
+    }
+    let res = f();
+    if !pressed.is_empty() {
+        thread::sleep(Duration::from_millis(12));
+        for pk in pressed.iter().rev() {
+            let _ = plat::post_key_hold(pid, window_id, pk, false, use_physical);
+        }
+    }
+    res
 }
 
 // ---------------------------------------------------------------------------
@@ -886,6 +965,8 @@ impl DesktopController {
             "left",
             duration_sec,
             smooth,
+            false,
+            &[],
             use_phys,
             Some("移动光标"),
         )?;
@@ -933,6 +1014,8 @@ impl DesktopController {
             button,
             0.18,
             smooth,
+            false,
+            &[],
             use_phys,
             Some(act),
         )?;
@@ -949,7 +1032,7 @@ impl DesktopController {
                 if pid > 0 { Some(pid) } else { None },
             );
         }
-        plat::post_click(pid, wid, x, y, button, clicks, interval_ms, bounds, use_phys)?;
+        plat::post_click(pid, wid, x, y, button, clicks, interval_ms, bounds, &[], use_phys)?;
         if let Ok(mut st) = self.state.lock() {
             st.virtual_cursor = (x, y);
         }
@@ -972,6 +1055,18 @@ impl DesktopController {
         duration_sec: f64,
         button: &str,
     ) -> Result<(), String> {
+        self.drag_to_ex(x, y, duration_sec, button, &[], false)
+    }
+
+    pub fn drag_to_ex(
+        &self,
+        x: f64,
+        y: f64,
+        duration_sec: f64,
+        button: &str,
+        modifiers: &[String],
+        straight: bool,
+    ) -> Result<(), String> {
         self.check_failsafe()?;
         let (use_phys, _, _, _) = self.settings();
         let start = self
@@ -984,22 +1079,32 @@ impl DesktopController {
             Some(w) => (w.pid, w.window_id, Some(w.bounds), Some(w.owner.as_str())),
             None => (0, 0, None, None),
         };
-        plat::post_mouse_down_up(pid, wid, start.0, start.1, button, true, use_phys)?;
-        self.glide_between(
-            start,
-            (x, y),
-            bounds,
-            pid,
-            wid,
-            owner,
-            true,
-            button,
-            duration_sec.max(0.18),
-            true,
-            use_phys,
-            Some("拖拽"),
-        )?;
-        plat::post_mouse_down_up(pid, wid, x, y, button, false, use_phys)?;
+        let label = if modifiers.is_empty() {
+            "拖拽".to_string()
+        } else {
+            format!("{}+拖拽", modifiers.join("+"))
+        };
+        with_held_keys(pid, wid, modifiers, use_phys, || {
+            plat::post_mouse_down_up(pid, wid, start.0, start.1, button, true, modifiers, use_phys)?;
+            let res = self.glide_between(
+                start,
+                (x, y),
+                bounds,
+                pid,
+                wid,
+                owner,
+                true,
+                button,
+                duration_sec.max(0.18),
+                true,
+                straight,
+                modifiers,
+                use_phys,
+                Some(&label),
+            );
+            let _ = plat::post_mouse_down_up(pid, wid, x, y, button, false, modifiers, use_phys);
+            res
+        })?;
         if let Ok(mut st) = self.state.lock() {
             st.virtual_cursor = (x, y);
         }
@@ -1007,7 +1112,228 @@ impl DesktopController {
         Ok(())
     }
 
+    pub fn draw_strokes(
+        &self,
+        strokes: &[Vec<(f64, f64)>],
+        duration_sec: f64,
+        button: &str,
+        modifiers: &[String],
+        physical_override: Option<bool>,
+    ) -> Result<usize, String> {
+        if strokes.is_empty() {
+            return Err("draw_strokes requires at least one stroke".into());
+        }
+        self.check_failsafe()?;
+        let (default_phys, _, _, _) = self.settings();
+        let use_phys = physical_override.unwrap_or(default_phys);
+        let restore_phys = if physical_override == Some(true) && !default_phys {
+            Some(plat::physical_position())
+        } else {
+            None
+        };
+
+        let first_pt = strokes.iter().find_map(|s| s.first().copied()).unwrap_or((0.0, 0.0));
+        let target_win = self.window_at_point(first_pt.0, first_pt.1);
+        let (pid, wid, bounds, owner) = match &target_win {
+            Some(w) => (w.pid, w.window_id, Some(w.bounds), Some(w.owner.as_str())),
+            None => (0, 0, None, None),
+        };
+
+        let res = self.execute_strokes_in_coords(
+            strokes,
+            bounds,
+            pid,
+            wid,
+            owner,
+            duration_sec,
+            button,
+            modifiers,
+            use_phys,
+        );
+
+        if let Some(orig) = restore_phys {
+            thread::sleep(Duration::from_millis(25));
+            let _ = plat::post_move(0, 0, orig.x as f64, orig.y as f64, false, "left", &[], true);
+        }
+
+        if let Ok((_, last_xy)) = &res {
+            if let Ok(mut st) = self.state.lock() {
+                st.virtual_cursor = *last_xy;
+            }
+        }
+        self.post_action_pause();
+        res.map(|(samples, _)| samples)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_strokes_in_coords(
+        &self,
+        strokes: &[Vec<(f64, f64)>],
+        clamp_bounds: Option<Bounds>,
+        pid: u32,
+        wid: u64,
+        owner: Option<&str>,
+        duration_sec: f64,
+        button: &str,
+        modifiers: &[String],
+        use_phys: bool,
+    ) -> Result<(usize, (f64, f64)), String> {
+        let mut total_samples = 0usize;
+        let mut last_pt = (0.0, 0.0);
+        let per_stroke_dur = (duration_sec.clamp(0.08, 8.0)) / (strokes.len().max(1) as f64);
+        let label = if modifiers.is_empty() {
+            "绘制路径".to_string()
+        } else {
+            format!("{}+绘制", modifiers.join("+"))
+        };
+
+        with_held_keys(pid, wid, modifiers, use_phys, || {
+            for (s_idx, stroke) in strokes.iter().enumerate() {
+                if stroke.is_empty() {
+                    continue;
+                }
+                self.check_failsafe()?;
+                let mapped: Vec<(f64, f64)> = stroke
+                    .iter()
+                    .map(|&(x, y)| match clamp_bounds {
+                        Some(b) => b.clamp_point(x, y),
+                        None => (x, y),
+                    })
+                    .collect();
+                let p0 = mapped[0];
+                last_pt = p0;
+
+                if mapped.len() == 1 {
+                    if self.hud.is_enabled() {
+                        self.hud.click(
+                            p0.0,
+                            p0.1,
+                            button,
+                            1,
+                            owner,
+                            Some(&label),
+                            clamp_bounds,
+                            if wid > 0 { Some(wid) } else { None },
+                            if pid > 0 { Some(pid) } else { None },
+                        );
+                    }
+                    plat::post_click(pid, wid, p0.0, p0.1, button, 1, 50, clamp_bounds, modifiers, use_phys)?;
+                    total_samples += 1;
+                    continue;
+                }
+
+                // Move cleanly to start vertex before pressing pen down
+                if self.hud.is_enabled() {
+                    self.hud.cursor(
+                        p0.0,
+                        p0.1,
+                        false,
+                        owner,
+                        Some("准备落笔"),
+                        clamp_bounds,
+                        if wid > 0 { Some(wid) } else { None },
+                        if pid > 0 { Some(pid) } else { None },
+                    );
+                }
+                plat::post_move(pid, wid, p0.0, p0.1, false, button, modifiers, use_phys)?;
+                thread::sleep(Duration::from_millis(18));
+
+                // Press down at start vertex
+                plat::post_mouse_down_up(pid, wid, p0.0, p0.1, button, true, modifiers, use_phys)?;
+                thread::sleep(Duration::from_millis(18));
+
+                // Measure total geometric length for proportional timing
+                let mut total_len = 0.0f64;
+                for seg in mapped.windows(2) {
+                    let dx = seg[1].0 - seg[0].0;
+                    let dy = seg[1].1 - seg[0].1;
+                    total_len += (dx * dx + dy * dy).sqrt();
+                }
+                let total_len = total_len.max(1.0);
+
+                let stroke_res: Result<(), String> = (|| {
+                    let mut since_check = 0usize;
+                    for seg in mapped.windows(2) {
+                        let a = seg[0];
+                        let b = seg[1];
+                        let dx = b.0 - a.0;
+                        let dy = b.1 - a.1;
+                        let seg_len = (dx * dx + dy * dy).sqrt();
+                        if seg_len < 0.5 {
+                            continue;
+                        }
+                        let steps = ((seg_len / 9.0).round() as usize).clamp(2, 40);
+                        let seg_dur = per_stroke_dur * (seg_len / total_len);
+                        let sleep_ms = ((seg_dur * 1000.0) / (steps as f64))
+                            .round()
+                            .clamp(4.0, 16.0) as u64;
+
+                        for i in 1..=steps {
+                            since_check += 1;
+                            if since_check >= 8 {
+                                self.check_failsafe()?;
+                                since_check = 0;
+                            }
+                            let t = (i as f64) / (steps as f64);
+                            let px = a.0 + dx * t;
+                            let py = a.1 + dy * t;
+                            let (cx, cy) = match clamp_bounds {
+                                Some(bnd) => bnd.clamp_point(px, py),
+                                None => (px, py),
+                            };
+                            if self.hud.is_enabled() {
+                                self.hud.cursor(
+                                    cx,
+                                    cy,
+                                    true,
+                                    owner,
+                                    Some(&label),
+                                    clamp_bounds,
+                                    if wid > 0 { Some(wid) } else { None },
+                                    if pid > 0 { Some(pid) } else { None },
+                                );
+                            }
+                            plat::post_move(pid, wid, cx, cy, true, button, modifiers, use_phys)?;
+                            total_samples += 1;
+                            last_pt = (cx, cy);
+                            thread::sleep(Duration::from_millis(sleep_ms));
+                        }
+                    }
+                    Ok(())
+                })();
+
+                thread::sleep(Duration::from_millis(16));
+                let _ = plat::post_mouse_down_up(
+                    pid,
+                    wid,
+                    last_pt.0,
+                    last_pt.1,
+                    button,
+                    false,
+                    modifiers,
+                    use_phys,
+                );
+                stroke_res?;
+                if s_idx + 1 < strokes.len() {
+                    thread::sleep(Duration::from_millis(24));
+                }
+            }
+            Ok((total_samples, last_pt))
+        })
+    }
+
     pub fn scroll(&self, clicks: i32, horizontal: i32, x: Option<f64>, y: Option<f64>) -> Result<(), String> {
+        self.scroll_ex(clicks, horizontal, x, y, &[])
+    }
+
+    pub fn scroll_ex(
+        &self,
+        clicks: i32,
+        horizontal: i32,
+        x: Option<f64>,
+        y: Option<f64>,
+        modifiers: &[String],
+    ) -> Result<(), String> {
         self.check_failsafe()?;
         let (use_phys, _, _, _) = self.settings();
         let cur = self.state.lock().map(|s| s.virtual_cursor).unwrap_or((0.0, 0.0));
@@ -1018,17 +1344,38 @@ impl DesktopController {
             None => (0, 0, None, None),
         };
         if self.hud.is_enabled() {
+            let act = if modifiers.is_empty() {
+                format!("滚动 {clicks}")
+            } else {
+                format!("{}+滚动 {clicks}", modifiers.join("+"))
+            };
             self.hud.action(
-                &format!("滚动 {clicks}"),
+                &act,
                 owner,
                 bounds,
                 if wid > 0 { Some(wid) } else { None },
                 if pid > 0 { Some(pid) } else { None },
             );
         }
-        plat::post_scroll(pid, wid, gx, gy, clicks, horizontal, use_phys);
+        with_held_keys(pid, wid, modifiers, use_phys, || {
+            plat::post_scroll(pid, wid, gx, gy, clicks, horizontal, modifiers, use_phys);
+            Ok(())
+        })?;
         self.post_action_pause();
         Ok(())
+    }
+
+    pub fn key_down(&self, key: &str) -> Result<(), String> {
+        self.check_failsafe()?;
+        let (use_phys, _, _, _) = self.settings();
+        let front = plat::active_app();
+        plat::post_key_hold(front.pid, 0, key, true, use_phys)
+    }
+
+    pub fn key_up(&self, key: &str) -> Result<(), String> {
+        let (use_phys, _, _, _) = self.settings();
+        let front = plat::active_app();
+        plat::post_key_hold(front.pid, 0, key, false, use_phys)
     }
 
     pub fn write(&self, text: &str, interval_ms: u64) -> Result<(), String> {
@@ -1080,6 +1427,8 @@ impl DesktopController {
         button: &str,
         duration_sec: f64,
         smooth: bool,
+        straight: bool,
+        modifiers: &[String],
         use_phys: bool,
         action_label: Option<&str>,
     ) -> Result<(), String> {
@@ -1110,23 +1459,30 @@ impl DesktopController {
                 );
             }
             if dragging || use_phys {
-                plat::post_move(pid, window_id, ex, ey, dragging, button, use_phys)?;
+                plat::post_move(pid, window_id, ex, ey, dragging, button, modifiers, use_phys)?;
             }
             return Ok(());
         }
 
-        let steps = ((dist / 22.0).round() as usize).clamp(6, 20);
-        let dur = duration_sec.clamp(0.08, 0.45);
-        let sleep_ms = ((dur * 1000.0) / (steps as f64)).round().clamp(8.0, 22.0) as u64;
+        let steps = if straight {
+            ((dist / 10.0).round() as usize).clamp(4, 60)
+        } else {
+            ((dist / 22.0).round() as usize).clamp(6, 20)
+        };
+        let dur = duration_sec.clamp(0.08, 1.5);
+        let sleep_ms = ((dur * 1000.0) / (steps as f64)).round().clamp(5.0, 22.0) as u64;
 
-        // Subtle natural perpendicular arc for lifelike cursor motion
-        let arc_mag = (dist * 0.045).min(18.0);
+        let arc_mag = if straight { 0.0 } else { (dist * 0.045).min(18.0) };
         let (nx, ny) = (-dy / dist, dx / dist);
 
         for i in 1..=steps {
             let t = (i as f64) / (steps as f64);
-            let ease = t * t * (3.0 - 2.0 * t); // cubic smoothstep
-            let arc = (std::f64::consts::PI * t).sin() * arc_mag;
+            let ease = if straight { t } else { t * t * (3.0 - 2.0 * t) };
+            let arc = if straight {
+                0.0
+            } else {
+                (std::f64::consts::PI * t).sin() * arc_mag
+            };
             let raw_x = sx + dx * ease + nx * arc;
             let raw_y = sy + dy * ease + ny * arc;
             let (px, py) = match clamp_bounds {
@@ -1146,7 +1502,7 @@ impl DesktopController {
                 );
             }
             if dragging || use_phys {
-                plat::post_move(pid, window_id, px, py, dragging, button, use_phys)?;
+                plat::post_move(pid, window_id, px, py, dragging, button, modifiers, use_phys)?;
             }
             if i < steps {
                 thread::sleep(Duration::from_millis(sleep_ms));
@@ -1732,6 +2088,8 @@ impl AppTarget {
             "left",
             duration_sec,
             smooth,
+            false,
+            &[],
             use_phys,
             Some("移动光标"),
         )?;
@@ -1772,6 +2130,8 @@ impl AppTarget {
             button,
             0.16,
             smooth,
+            false,
+            &[],
             use_phys,
             Some(label),
         )?;
@@ -1797,6 +2157,7 @@ impl AppTarget {
             clicks,
             interval_ms,
             Some(self.bounds),
+            &[],
             use_phys,
         )?;
         self.save_cursor_in_window(gx, gy);
@@ -1830,33 +2191,154 @@ impl AppTarget {
         duration_sec: f64,
         button: &str,
     ) -> Result<(), String> {
+        self.drag_to_ex(lx, ly, duration_sec, button, &[], false)
+    }
+
+    pub fn drag_to_ex(
+        &mut self,
+        lx: f64,
+        ly: f64,
+        duration_sec: f64,
+        button: &str,
+        modifiers: &[String],
+        straight: bool,
+    ) -> Result<(), String> {
         self.desktop.check_failsafe()?;
         let _ = self.refresh();
         let (use_phys, _, _, _) = self.desktop.settings();
         let start = self.current_cursor_in_window();
         let end = self.local_to_screen(lx, ly);
-        plat::post_mouse_down_up(self.pid, self.window_id, start.0, start.1, button, true, use_phys)?;
-        self.desktop.glide_between(
-            start,
-            end,
-            Some(self.bounds),
-            self.pid,
-            self.window_id,
-            Some(&self.owner),
-            true,
-            button,
-            duration_sec.max(0.18),
-            true,
-            use_phys,
-            Some("拖拽"),
-        )?;
-        plat::post_mouse_down_up(self.pid, self.window_id, end.0, end.1, button, false, use_phys)?;
+        let label = if modifiers.is_empty() {
+            "拖拽".to_string()
+        } else {
+            format!("{}+拖拽", modifiers.join("+"))
+        };
+        with_held_keys(self.pid, self.window_id, modifiers, use_phys, || {
+            plat::post_mouse_down_up(
+                self.pid,
+                self.window_id,
+                start.0,
+                start.1,
+                button,
+                true,
+                modifiers,
+                use_phys,
+            )?;
+            let res = self.desktop.glide_between(
+                start,
+                end,
+                Some(self.bounds),
+                self.pid,
+                self.window_id,
+                Some(&self.owner),
+                true,
+                button,
+                duration_sec.max(0.18),
+                true,
+                straight,
+                modifiers,
+                use_phys,
+                Some(&label),
+            );
+            let _ = plat::post_mouse_down_up(
+                self.pid,
+                self.window_id,
+                end.0,
+                end.1,
+                button,
+                false,
+                modifiers,
+                use_phys,
+            );
+            res
+        })?;
         self.save_cursor_in_window(end.0, end.1);
         self.desktop.post_action_pause();
         Ok(())
     }
 
+    pub fn draw_strokes(
+        &mut self,
+        local_strokes: &[Vec<(f64, f64)>],
+        duration_sec: f64,
+        button: &str,
+        modifiers: &[String],
+        physical_override: Option<bool>,
+    ) -> Result<usize, String> {
+        if local_strokes.is_empty() {
+            return Err("draw_strokes requires at least one stroke".into());
+        }
+        self.desktop.check_failsafe()?;
+        let _ = self.refresh();
+        let (default_phys, _, _, _) = self.desktop.settings();
+        let use_phys = physical_override.unwrap_or(default_phys);
+        let restore_phys = if physical_override == Some(true) && !default_phys {
+            Some(plat::physical_position())
+        } else {
+            None
+        };
+
+        let screen_strokes: Vec<Vec<(f64, f64)>> = local_strokes
+            .iter()
+            .map(|st| {
+                st.iter()
+                    .map(|&(lx, ly)| self.local_to_screen(lx, ly))
+                    .collect()
+            })
+            .collect();
+
+        let res = self.desktop.execute_strokes_in_coords(
+            &screen_strokes,
+            Some(self.bounds),
+            self.pid,
+            self.window_id,
+            Some(&self.owner),
+            duration_sec,
+            button,
+            modifiers,
+            use_phys,
+        );
+
+        if let Some(orig) = restore_phys {
+            thread::sleep(Duration::from_millis(25));
+            let _ = plat::post_move(0, 0, orig.x as f64, orig.y as f64, false, "left", &[], true);
+        }
+
+        if let Ok((_, last_xy)) = &res {
+            self.save_cursor_in_window(last_xy.0, last_xy.1);
+        }
+        self.desktop.post_action_pause();
+        res.map(|(samples, _)| samples)
+    }
+
+    pub fn draw_path(
+        &mut self,
+        points: &[(f64, f64)],
+        closed: bool,
+        duration_sec: f64,
+        button: &str,
+        modifiers: &[String],
+        physical_override: Option<bool>,
+    ) -> Result<usize, String> {
+        let mut pts = points.to_vec();
+        if closed && pts.len() >= 3 {
+            pts.push(pts[0]);
+        }
+        self.draw_strokes(&[pts], duration_sec, button, modifiers, physical_override)
+    }
+
     pub fn scroll(&mut self, clicks: i32, horizontal: i32, lx: Option<f64>, ly: Option<f64>) -> Result<(), String> {
+        self.scroll_ex(clicks, horizontal, lx, ly, &[])
+    }
+
+    pub fn scroll_ex(
+        &mut self,
+        clicks: i32,
+        horizontal: i32,
+        lx: Option<f64>,
+        ly: Option<f64>,
+        modifiers: &[String],
+    ) -> Result<(), String> {
         self.desktop.check_failsafe()?;
         let _ = self.refresh();
         let (use_phys, _, _, _) = self.desktop.settings();
@@ -1865,17 +2347,38 @@ impl AppTarget {
             _ => self.current_cursor_in_window(),
         };
         if self.desktop.hud.is_enabled() {
+            let act = if modifiers.is_empty() {
+                format!("滚动 {clicks}")
+            } else {
+                format!("{}+滚动 {clicks}", modifiers.join("+"))
+            };
             self.desktop.hud.action(
-                &format!("滚动 {clicks}"),
+                &act,
                 Some(&self.owner),
                 Some(self.bounds),
                 Some(self.window_id),
                 Some(self.pid),
             );
         }
-        plat::post_scroll(self.pid, self.window_id, gx, gy, clicks, horizontal, use_phys);
+        with_held_keys(self.pid, self.window_id, modifiers, use_phys, || {
+            plat::post_scroll(self.pid, self.window_id, gx, gy, clicks, horizontal, modifiers, use_phys);
+            Ok(())
+        })?;
         self.desktop.post_action_pause();
         Ok(())
+    }
+
+    pub fn key_down(&mut self, key: &str) -> Result<(), String> {
+        self.desktop.check_failsafe()?;
+        let _ = self.refresh();
+        let (use_phys, _, _, _) = self.desktop.settings();
+        plat::post_key_hold(self.pid, self.window_id, key, true, use_phys)
+    }
+
+    pub fn key_up(&mut self, key: &str) -> Result<(), String> {
+        let _ = self.refresh();
+        let (use_phys, _, _, _) = self.desktop.settings();
+        plat::post_key_hold(self.pid, self.window_id, key, false, use_phys)
     }
 
     pub fn write(&mut self, text: &str, interval_ms: u64) -> Result<(), String> {

@@ -52,6 +52,8 @@ const WM_CHAR: u32 = 0x0102;
 
 const MK_LBUTTON: usize = 0x0001;
 const MK_RBUTTON: usize = 0x0002;
+const MK_SHIFT: usize = 0x0004;
+const MK_CONTROL: usize = 0x0008;
 const MK_MBUTTON: usize = 0x0010;
 
 const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
@@ -678,12 +680,25 @@ fn phys_btn_flags(button: &str) -> Result<(u32, u32), String> {
     }
 }
 
+pub fn modifiers_to_mk_flags(modifiers: &[String]) -> usize {
+    let mut flags = 0usize;
+    for m in modifiers {
+        match m.trim().to_lowercase().as_str() {
+            "shift" | "shiftleft" | "shiftright" => flags |= MK_SHIFT,
+            "ctrl" | "control" | "ctrlleft" | "ctrlright" => flags |= MK_CONTROL,
+            _ => {}
+        }
+    }
+    flags
+}
+
 pub fn post_move_in_window(
     window_id: u64,
     gx: f64,
     gy: f64,
     dragging: bool,
     button: &str,
+    mk_mods: usize,
     use_physical: bool,
 ) -> Result<(), String> {
     if use_physical || window_id == 0 {
@@ -694,8 +709,9 @@ pub fn post_move_in_window(
     }
     let (_, _, mk) = wm_btn_msgs(button)?;
     let (th, cx, cy) = resolve_child_client_xy(window_id as HWND, gx, gy);
+    let wp = if dragging { mk | mk_mods } else { mk_mods };
     unsafe {
-        PostMessageW(th, WM_MOUSEMOVE, if dragging { mk } else { 0 }, make_lparam(cx, cy));
+        PostMessageW(th, WM_MOUSEMOVE, wp, make_lparam(cx, cy));
     }
     Ok(())
 }
@@ -707,6 +723,7 @@ pub fn post_click_in_window(
     button: &str,
     clicks: u32,
     interval_ms: u64,
+    mk_mods: usize,
     use_physical: bool,
 ) -> Result<(), String> {
     if use_physical || window_id == 0 {
@@ -730,15 +747,15 @@ pub fn post_click_in_window(
     let lp = make_lparam(cx, cy);
     unsafe {
         for i in 0..clicks.max(1) {
-            PostMessageW(th, WM_MOUSEMOVE, 0, lp);
+            PostMessageW(th, WM_MOUSEMOVE, mk_mods, lp);
             let msg = if i == 1 && button.eq_ignore_ascii_case("left") {
                 WM_LBUTTONDBLCLK
             } else {
                 dn_msg
             };
-            PostMessageW(th, msg, mk, lp);
+            PostMessageW(th, msg, mk | mk_mods, lp);
             thread::sleep(Duration::from_millis(20));
-            PostMessageW(th, up_msg, 0, lp);
+            PostMessageW(th, up_msg, mk_mods, lp);
             if i + 1 < clicks {
                 thread::sleep(Duration::from_millis(interval_ms));
             }
@@ -753,6 +770,7 @@ pub fn post_mouse_down_up(
     gy: f64,
     button: &str,
     down: bool,
+    mk_mods: usize,
     use_physical: bool,
 ) -> Result<(), String> {
     if use_physical || window_id == 0 {
@@ -769,7 +787,7 @@ pub fn post_mouse_down_up(
         PostMessageW(
             th,
             if down { dn_msg } else { up_msg },
-            if down { mk } else { 0 },
+            if down { mk | mk_mods } else { mk_mods },
             make_lparam(cx, cy),
         );
     }
@@ -782,6 +800,7 @@ pub fn post_scroll_in_window(
     gy: f64,
     clicks: i32,
     horizontal: i32,
+    mk_mods: usize,
     use_physical: bool,
 ) {
     if use_physical || window_id == 0 {
@@ -799,14 +818,36 @@ pub fn post_scroll_in_window(
     let lp = make_lparam(gx.round() as i32, gy.round() as i32);
     unsafe {
         if clicks != 0 {
-            let wp = (((clicks * 120) as u32 & 0xFFFF) << 16) as WPARAM;
+            let wp = ((((clicks * 120) as u32 & 0xFFFF) << 16) as WPARAM) | (mk_mods & 0xFFFF);
             PostMessageW(th, WM_MOUSEWHEEL, wp, lp);
         }
         if horizontal != 0 {
-            let wp = (((horizontal * 120) as u32 & 0xFFFF) << 16) as WPARAM;
+            let wp = ((((horizontal * 120) as u32 & 0xFFFF) << 16) as WPARAM) | (mk_mods & 0xFFFF);
             PostMessageW(th, WM_MOUSEHWHEEL, wp, lp);
         }
     }
+}
+
+pub fn post_key_hold(
+    window_id: u64,
+    key: &str,
+    down: bool,
+    use_physical: bool,
+) -> Result<(), String> {
+    let vk = vk_for_name(key)?;
+    unsafe {
+        if use_physical || window_id == 0 {
+            keybd_event(vk, 0, if down { 0 } else { KEYEVENTF_KEYUP }, 0);
+        } else {
+            PostMessageW(
+                window_id as HWND,
+                if down { WM_KEYDOWN } else { WM_KEYUP },
+                vk as WPARAM,
+                0,
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn vk_for_name(key: &str) -> Result<u8, String> {

@@ -114,6 +114,42 @@ const DIGIT_GLYPHS: [[u8; 7]; 10] = [
     [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100], // 9
 ];
 
+fn blend_pixel(img: &mut RgbaImage, x: i32, y: i32, color: Rgba<u8>) {
+    let w = img.width() as i32;
+    let h = img.height() as i32;
+    if x < 0 || y < 0 || x >= w || y >= h {
+        return;
+    }
+    let a = color[3] as u32;
+    if a == 0 {
+        return;
+    }
+    if a == 255 {
+        img.put_pixel(x as u32, y as u32, color);
+        return;
+    }
+    let dst = img.get_pixel(x as u32, y as u32);
+    let inv = 255 - a;
+    let r = ((color[0] as u32) * a + (dst[0] as u32) * inv + 127) / 255;
+    let g = ((color[1] as u32) * a + (dst[1] as u32) * inv + 127) / 255;
+    let b = ((color[2] as u32) * a + (dst[2] as u32) * inv + 127) / 255;
+    img.put_pixel(x as u32, y as u32, Rgba([r as u8, g as u8, b as u8, 255]));
+}
+
+fn blend_rect(img: &mut RgbaImage, x0: i32, y0: i32, x1: i32, y1: i32, color: Rgba<u8>) {
+    let w = img.width() as i32;
+    let h = img.height() as i32;
+    let lx = x0.clamp(0, w);
+    let rx = x1.clamp(0, w);
+    let ty = y0.clamp(0, h);
+    let by = y1.clamp(0, h);
+    for y in ty..by {
+        for x in lx..rx {
+            blend_pixel(img, x, y, color);
+        }
+    }
+}
+
 fn fill_rect(img: &mut RgbaImage, x0: i32, y0: i32, x1: i32, y1: i32, color: Rgba<u8>) {
     let w = img.width() as i32;
     let h = img.height() as i32;
@@ -135,27 +171,50 @@ fn stroke_rect(img: &mut RgbaImage, x0: i32, y0: i32, x1: i32, y1: i32, width: i
     fill_rect(img, x1 - width, y0, x1, y1, color);
 }
 
-fn draw_digits(img: &mut RgbaImage, text: &str, x0: i32, y0: i32, color: Rgba<u8>) {
+fn draw_digits_scaled(
+    img: &mut RgbaImage,
+    text: &str,
+    x0: i32,
+    y0: i32,
+    scale: i32,
+    color: Rgba<u8>,
+) {
+    let sc = scale.max(1);
     let mut cx = x0;
     let w = img.width() as i32;
     let h = img.height() as i32;
     for ch in text.chars() {
-        if let Some(d) = ch.to_digit(10) {
-            let glyph = DIGIT_GLYPHS[d as usize];
+        let glyph_opt: Option<[u8; 7]> = match ch {
+            '0'..='9' => Some(DIGIT_GLYPHS[(ch as u8 - b'0') as usize]),
+            '-' => Some([0, 0, 0, 0b11111, 0, 0, 0]),
+            ',' => Some([0, 0, 0, 0, 0, 0b00110, 0b00100]),
+            _ => None,
+        };
+        if let Some(glyph) = glyph_opt {
             for (row, &bits) in glyph.iter().enumerate() {
                 for col in 0..5 {
                     if (bits & (1 << (4 - col))) != 0 {
-                        let px = cx + col;
-                        let py = y0 + (row as i32);
-                        if px >= 0 && px < w && py >= 0 && py < h {
-                            img.put_pixel(px as u32, py as u32, color);
+                        let bx = cx + col * sc;
+                        let by = y0 + (row as i32) * sc;
+                        for dy in 0..sc {
+                            for dx in 0..sc {
+                                let px = bx + dx;
+                                let py = by + dy;
+                                if px >= 0 && px < w && py >= 0 && py < h {
+                                    img.put_pixel(px as u32, py as u32, color);
+                                }
+                            }
                         }
                     }
                 }
             }
-            cx += 6;
+            cx += 6 * sc;
         }
     }
+}
+
+fn draw_digits(img: &mut RgbaImage, text: &str, x0: i32, y0: i32, color: Rgba<u8>) {
+    draw_digits_scaled(img, text, x0, y0, 1, color);
 }
 
 pub fn draw_set_of_marks(
@@ -191,6 +250,381 @@ pub fn draw_set_of_marks(
         draw_digits(&mut out, &tag, x0 + 3, ty0 + 2, white);
     }
     out
+}
+
+pub fn draw_coordinate_grid(
+    img: &RgbaImage,
+    logical_size: Option<(i32, i32)>,
+    step_logical: i32,
+) -> RgbaImage {
+    let mut out = img.clone();
+    let step = step_logical.clamp(25, 500);
+    let half_step = (step / 2).max(10);
+    let (sx, sy) = compute_upscale_factors((img.width(), img.height()), logical_size);
+    let (lw, lh) = logical_size.unwrap_or((img.width() as i32, img.height() as i32));
+    let w = out.width() as i32;
+    let h = out.height() as i32;
+
+    let major_thick = if sx >= 1.8 { 2 } else { 1 };
+    let font_scale = if sx >= 1.6 { 2 } else { 1 };
+
+    let minor_col = Rgba([56, 189, 248, 70]);
+    let major_col = Rgba([56, 189, 248, 145]);
+    let shadow_col = Rgba([15, 23, 42, 95]);
+    let cross_col = Rgba([255, 140, 66, 200]);
+    let pill_bg = Rgba([15, 23, 42, 215]);
+    let white = Rgba([255, 255, 255, 255]);
+
+    // Vertical grid lines (stepping in logical X coordinates)
+    let mut lx = half_step;
+    while lx < lw {
+        let px = ((lx as f64) * sx).round() as i32;
+        let is_major = lx % step == 0;
+        if is_major {
+            blend_rect(&mut out, px + major_thick, 0, px + major_thick + 1, h, shadow_col);
+            blend_rect(&mut out, px, 0, px + major_thick, h, major_col);
+        } else {
+            let mut y = 0;
+            while y < h {
+                blend_rect(&mut out, px, y, px + 1, (y + 4).min(h), minor_col);
+                y += 8;
+            }
+        }
+        lx += half_step;
+    }
+
+    // Horizontal grid lines (stepping in logical Y coordinates)
+    let mut ly = half_step;
+    while ly < lh {
+        let py = ((ly as f64) * sy).round() as i32;
+        let is_major = ly % step == 0;
+        if is_major {
+            blend_rect(&mut out, 0, py + major_thick, w, py + major_thick + 1, shadow_col);
+            blend_rect(&mut out, 0, py, w, py + major_thick, major_col);
+        } else {
+            let mut x = 0;
+            while x < w {
+                blend_rect(&mut out, x, py, (x + 4).min(w), py + 1, minor_col);
+                x += 8;
+            }
+        }
+        ly += half_step;
+    }
+
+    // Intersection crosshairs at every (k*step, m*step)
+    let arm = 3 * font_scale;
+    let mut gx = step;
+    while gx < lw {
+        let px = ((gx as f64) * sx).round() as i32;
+        let mut gy = step;
+        while gy < lh {
+            let py = ((gy as f64) * sy).round() as i32;
+            blend_rect(&mut out, px - arm, py, px + arm + major_thick, py + major_thick, cross_col);
+            blend_rect(&mut out, px, py - arm, px + major_thick, py + arm + major_thick, cross_col);
+            gy += step;
+        }
+        gx += step;
+    }
+
+    // Edge ruler badges: top & bottom (X logical coordinates)
+    let pad_x = 3 * font_scale;
+    let pad_y = 2 * font_scale;
+    let badge_h = 7 * font_scale + pad_y * 2;
+    let mut rx = step;
+    while rx < lw {
+        let px = ((rx as f64) * sx).round() as i32;
+        let label = rx.to_string();
+        let text_w = (label.len() as i32) * 6 * font_scale - font_scale;
+        let badge_w = text_w + pad_x * 2;
+        let bx0 = (px - badge_w / 2).clamp(2, (w - badge_w - 2).max(2));
+        // Top ruler
+        blend_rect(&mut out, bx0, 2, bx0 + badge_w, 2 + badge_h, pill_bg);
+        draw_digits_scaled(&mut out, &label, bx0 + pad_x, 2 + pad_y, font_scale, white);
+        // Bottom ruler on taller canvases
+        if h > 180 {
+            let by0 = (h - badge_h - 2).max(2);
+            blend_rect(&mut out, bx0, by0, bx0 + badge_w, by0 + badge_h, pill_bg);
+            draw_digits_scaled(&mut out, &label, bx0 + pad_x, by0 + pad_y, font_scale, white);
+        }
+        rx += step;
+    }
+
+    // Edge ruler badges: left & right (Y logical coordinates)
+    let mut ry = step;
+    while ry < lh {
+        let py = ((ry as f64) * sy).round() as i32;
+        let label = ry.to_string();
+        let text_w = (label.len() as i32) * 6 * font_scale - font_scale;
+        let badge_w = text_w + pad_x * 2;
+        let by0 = (py - badge_h / 2).clamp(badge_h + 4, (h - badge_h - 2).max(badge_h + 4));
+        // Left ruler
+        blend_rect(&mut out, 2, by0, 2 + badge_w, by0 + badge_h, pill_bg);
+        draw_digits_scaled(&mut out, &label, 2 + pad_x, by0 + pad_y, font_scale, white);
+        // Right ruler on wider canvases
+        if w > 180 {
+            let bx0 = (w - badge_w - 2).max(2);
+            blend_rect(&mut out, bx0, by0, bx0 + badge_w, by0 + badge_h, pill_bg);
+            draw_digits_scaled(&mut out, &label, bx0 + pad_x, by0 + pad_y, font_scale, white);
+        }
+        ry += step;
+    }
+
+    out
+}
+
+pub fn catmull_rom_subdivide(
+    points: &[(f64, f64)],
+    closed: bool,
+    subdivisions: usize,
+) -> Vec<(f64, f64)> {
+    let n = points.len();
+    if n < 3 || subdivisions <= 1 {
+        let mut out = points.to_vec();
+        if closed && n >= 3 {
+            out.push(points[0]);
+        }
+        return out;
+    }
+    let subs = subdivisions.clamp(2, 24);
+    let seg_count = if closed { n } else { n - 1 };
+    let mut out = Vec::with_capacity(seg_count * subs + 1);
+
+    let get_pt = |idx: isize| -> (f64, f64) {
+        if closed {
+            let m = ((idx % (n as isize)) + (n as isize)) as usize % n;
+            points[m]
+        } else {
+            let clamped = idx.clamp(0, (n - 1) as isize) as usize;
+            points[clamped]
+        }
+    };
+
+    for i in 0..seg_count {
+        let ii = i as isize;
+        let p0 = get_pt(ii - 1);
+        let p1 = get_pt(ii);
+        let p2 = get_pt(ii + 1);
+        let p3 = get_pt(ii + 2);
+        for s in 0..subs {
+            let t = (s as f64) / (subs as f64);
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let x = 0.5
+                * ((2.0 * p1.0)
+                    + (-p0.0 + p2.0) * t
+                    + (2.0 * p0.0 - 5.0 * p1.0 + 4.0 * p2.0 - p3.0) * t2
+                    + (-p0.0 + 3.0 * p1.0 - 3.0 * p2.0 + p3.0) * t3);
+            let y = 0.5
+                * ((2.0 * p1.1)
+                    + (-p0.1 + p2.1) * t
+                    + (2.0 * p0.1 - 5.0 * p1.1 + 4.0 * p2.1 - p3.1) * t2
+                    + (-p0.1 + 3.0 * p1.1 - 3.0 * p2.1 + p3.1) * t3);
+            out.push((x, y));
+        }
+    }
+    if closed {
+        out.push(points[0]);
+    } else {
+        out.push(points[n - 1]);
+    }
+    out
+}
+
+fn json_num(v: &serde_json::Value, key: &str) -> Option<f64> {
+    v.get(key)
+        .and_then(|x| x.as_f64().or_else(|| x.as_i64().map(|i| i as f64)))
+}
+
+fn json_pair(v: &serde_json::Value, key: &str) -> Option<(f64, f64)> {
+    let arr = v.get(key)?.as_array()?;
+    if arr.len() < 2 {
+        return None;
+    }
+    let x = arr[0].as_f64().or_else(|| arr[0].as_i64().map(|i| i as f64))?;
+    let y = arr[1].as_f64().or_else(|| arr[1].as_i64().map(|i| i as f64))?;
+    Some((x, y))
+}
+
+fn json_points(v: &serde_json::Value, key: &str) -> Vec<(f64, f64)> {
+    let Some(arr) = v.get(key).and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut pts = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(pair) = item.as_array() {
+            if pair.len() >= 2 {
+                if let (Some(x), Some(y)) = (
+                    pair[0].as_f64().or_else(|| pair[0].as_i64().map(|i| i as f64)),
+                    pair[1].as_f64().or_else(|| pair[1].as_i64().map(|i| i as f64)),
+                ) {
+                    pts.push((x, y));
+                }
+            }
+        } else if let Some(obj) = item.as_object() {
+            if let (Some(x), Some(y)) = (
+                obj.get("x").and_then(|n| n.as_f64().or_else(|| n.as_i64().map(|i| i as f64))),
+                obj.get("y").and_then(|n| n.as_f64().or_else(|| n.as_i64().map(|i| i as f64))),
+            ) {
+                pts.push((x, y));
+            }
+        }
+    }
+    pts
+}
+
+pub fn generate_shape_strokes(
+    shape: &str,
+    params: &serde_json::Value,
+) -> Result<Vec<Vec<(f64, f64)>>, String> {
+    let kind = shape.trim().to_lowercase();
+    match kind.as_str() {
+        "path" | "polyline" => {
+            let pts = json_points(params, "points");
+            if pts.is_empty() {
+                return Err("shape 'path' requires non-empty 'points' array [[x, y], ...]".into());
+            }
+            let closed = params.get("closed").and_then(serde_json::Value::as_bool).unwrap_or(false);
+            let smooth = params
+                .get("smooth_curve")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let stroke = if smooth && pts.len() >= 3 {
+                catmull_rom_subdivide(&pts, closed, 8)
+            } else {
+                let mut v = pts;
+                if closed && v.len() >= 3 {
+                    v.push(v[0]);
+                }
+                v
+            };
+            Ok(vec![stroke])
+        }
+        "line" | "drag_box" => {
+            let p1 = json_pair(params, "from")
+                .or_else(|| Some((json_num(params, "x1")?, json_num(params, "y1")?)))
+                .ok_or_else(|| format!("shape '{kind}' requires 'from': [x1, y1] (or x1, y1)"))?;
+            let p2 = json_pair(params, "to")
+                .or_else(|| Some((json_num(params, "x2")?, json_num(params, "y2")?)))
+                .ok_or_else(|| format!("shape '{kind}' requires 'to': [x2, y2] (or x2, y2)"))?;
+            Ok(vec![vec![p1, p2]])
+        }
+        "rect" => {
+            let (x, y, w, h) = if let (Some(x), Some(y), Some(w), Some(h)) = (
+                json_num(params, "x"),
+                json_num(params, "y"),
+                json_num(params, "width"),
+                json_num(params, "height"),
+            ) {
+                (x, y, w, h)
+            } else if let (Some(p1), Some(p2)) = (json_pair(params, "from"), json_pair(params, "to")) {
+                (p1.0, p1.1, p2.0 - p1.0, p2.1 - p1.1)
+            } else {
+                return Err("shape 'rect' requires x, y, width, height (or from & to)".into());
+            };
+            Ok(vec![vec![
+                (x, y),
+                (x + w, y),
+                (x + w, y + h),
+                (x, y + h),
+                (x, y),
+            ]])
+        }
+        "rounded_rect" => {
+            let x = json_num(params, "x").ok_or("shape 'rounded_rect' requires x")?;
+            let y = json_num(params, "y").ok_or("shape 'rounded_rect' requires y")?;
+            let w = json_num(params, "width").ok_or("shape 'rounded_rect' requires width")?;
+            let h = json_num(params, "height").ok_or("shape 'rounded_rect' requires height")?;
+            let r_max = (w.abs().min(h.abs())) * 0.5;
+            let r = json_num(params, "radius")
+                .unwrap_or_else(|| r_max * 0.3)
+                .clamp(0.0, r_max);
+            let mut pts = Vec::new();
+            let corners = [
+                (x + w - r, y + r, -std::f64::consts::FRAC_PI_2, 0.0),
+                (x + w - r, y + h - r, 0.0, std::f64::consts::FRAC_PI_2),
+                (x + r, y + h - r, std::f64::consts::FRAC_PI_2, std::f64::consts::PI),
+                (x + r, y + r, std::f64::consts::PI, 1.5 * std::f64::consts::PI),
+            ];
+            let arc_steps = 6usize;
+            for (cx, cy, a0, a1) in corners {
+                for s in 0..=arc_steps {
+                    let a = a0 + (a1 - a0) * ((s as f64) / (arc_steps as f64));
+                    pts.push((cx + r * a.cos(), cy + r * a.sin()));
+                }
+            }
+            if let Some(&first) = pts.first() {
+                pts.push(first);
+            }
+            Ok(vec![pts])
+        }
+        "circle" => {
+            let cx = json_num(params, "cx")
+                .or_else(|| json_num(params, "x"))
+                .ok_or("shape 'circle' requires cx, cy, radius")?;
+            let cy = json_num(params, "cy")
+                .or_else(|| json_num(params, "y"))
+                .ok_or("shape 'circle' requires cx, cy, radius")?;
+            let r = json_num(params, "radius")
+                .or_else(|| json_num(params, "r"))
+                .ok_or("shape 'circle' requires radius")?;
+            let steps = 36usize;
+            let mut pts = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
+                let ang = 2.0 * std::f64::consts::PI * ((i as f64) / (steps as f64));
+                pts.push((cx + r * ang.cos(), cy + r * ang.sin()));
+            }
+            Ok(vec![pts])
+        }
+        "ellipse" => {
+            let (cx, cy, rx, ry) = if let (Some(cx), Some(cy), Some(rx), Some(ry)) = (
+                json_num(params, "cx"),
+                json_num(params, "cy"),
+                json_num(params, "rx"),
+                json_num(params, "ry"),
+            ) {
+                (cx, cy, rx, ry)
+            } else if let (Some(x), Some(y), Some(w), Some(h)) = (
+                json_num(params, "x"),
+                json_num(params, "y"),
+                json_num(params, "width"),
+                json_num(params, "height"),
+            ) {
+                (x + w * 0.5, y + h * 0.5, (w * 0.5).abs(), (h * 0.5).abs())
+            } else {
+                return Err("shape 'ellipse' requires cx, cy, rx, ry (or x, y, width, height)".into());
+            };
+            let steps = 36usize;
+            let mut pts = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
+                let ang = 2.0 * std::f64::consts::PI * ((i as f64) / (steps as f64));
+                pts.push((cx + rx * ang.cos(), cy + ry * ang.sin()));
+            }
+            Ok(vec![pts])
+        }
+        "arrow" => {
+            let p1 = json_pair(params, "from")
+                .or_else(|| Some((json_num(params, "x1")?, json_num(params, "y1")?)))
+                .ok_or("shape 'arrow' requires 'from': [x1, y1] (or x1, y1)")?;
+            let p2 = json_pair(params, "to")
+                .or_else(|| Some((json_num(params, "x2")?, json_num(params, "y2")?)))
+                .ok_or("shape 'arrow' requires 'to': [x2, y2] (or x2, y2)")?;
+            let head = json_num(params, "head_size").unwrap_or(16.0).clamp(6.0, 80.0);
+            let ang = (p2.1 - p1.1).atan2(p2.0 - p1.0);
+            let spread = 28.0f64.to_radians();
+            let wing_l = (
+                p2.0 - head * (ang - spread).cos(),
+                p2.1 - head * (ang - spread).sin(),
+            );
+            let wing_r = (
+                p2.0 - head * (ang + spread).cos(),
+                p2.1 - head * (ang + spread).sin(),
+            );
+            Ok(vec![vec![p1, p2], vec![wing_l, p2, wing_r]])
+        }
+        other => Err(format!(
+            "Unsupported draw shape '{other}' (expected path, line, rect, rounded_rect, circle, ellipse, arrow, drag_box)"
+        )),
+    }
 }
 
 pub fn compute_upscale_factors(img_size: (u32, u32), logical_size: Option<(i32, i32)>) -> (f64, f64) {

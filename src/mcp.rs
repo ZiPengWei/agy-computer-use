@@ -10,7 +10,9 @@ use serde_json::{json, Value};
 use crate::controller::DesktopController;
 use crate::script_engine::{execute_batch, SessionManager};
 use crate::types::{current_platform_name, Bounds};
-use crate::vision_tools::{draw_set_of_marks, encode_png_bytes};
+use crate::vision_tools::{
+    draw_coordinate_grid, draw_set_of_marks, encode_png_bytes, generate_shape_strokes,
+};
 
 fn downscale_if_needed(img: RgbaImage, max_width: u32) -> RgbaImage {
     if max_width == 0 || img.width() <= max_width {
@@ -127,7 +129,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "desktop_screenshot",
-            "description": "Capture the full desktop, a screen region, or an isolated background application window (even when occluded). Supports Set-of-Marks [1][2] overlay and frame-diff deduplication.",
+            "description": "Capture the full desktop, a screen region, or an isolated background application window (even when occluded). Supports Set-of-Marks [1][2] overlay, logical-coordinate ruler grid (annotate_grid) for blank canvases/artboards, and frame-diff deduplication.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -141,6 +143,8 @@ fn tool_definitions() -> Value {
                         "description": "Optional screen crop [x, y, width, height]."
                     },
                     "annotate_som": { "type": "boolean", "description": "Draw numbered Set-of-Marks [1][2] boxes over native controls (default false)." },
+                    "annotate_grid": { "type": "boolean", "description": "Overlay a logical-coordinate ruler grid (default false). Ideal for blank canvases, artboards, and whiteboards — pass grid numbers directly to desktop_draw / click / drag_to." },
+                    "grid_step": { "type": "integer", "description": "Logical pixel spacing between major grid lines when annotate_grid=true (default 100, range 25..500)." },
                     "skip_if_unchanged": { "type": "boolean", "description": "Skip sending PNG image if frame difference vs previous screenshot is <= diff_threshold (default false)." },
                     "diff_threshold": { "type": "number", "description": "Percentage threshold for unchanged detection (default 0.4)." },
                     "max_width": { "type": "integer", "description": "Optional max image width in pixels for token efficiency (default 1440)." }
@@ -148,8 +152,51 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "desktop_draw",
+            "description": "Draw geometric shapes, smooth freehand curves, polylines, arrows, or modifier-constrained bounding-box drags (e.g. Shift+drag square/circle, Space+drag canvas pan) on a design canvas, whiteboard, or image editor using logical coordinates.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string", "description": "Target app name / window title (coordinates are window-local logical px). Omit to draw in screen logical coordinates." },
+                    "shape": {
+                        "type": "string",
+                        "enum": ["path", "line", "rect", "rounded_rect", "circle", "ellipse", "arrow", "drag_box"],
+                        "description": "Drawing primitive (default 'path'). Use 'drag_box' when a design app's Rectangle/Ellipse/Frame tool expects a diagonal drag."
+                    },
+                    "points": {
+                        "type": "array",
+                        "description": "Waypoints [[x, y], ...] for shape='path'.",
+                        "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
+                    },
+                    "closed": { "type": "boolean", "description": "Close the path back to the starting point (default false)." },
+                    "smooth_curve": { "type": "boolean", "description": "Smooth 'path' waypoints using Catmull-Rom spline interpolation (default false)." },
+                    "from": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "Start point [x1, y1] for line, arrow, drag_box, or rect." },
+                    "to": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "End point [x2, y2] for line, arrow, drag_box, or rect." },
+                    "x": { "type": "number", "description": "Left logical X for rect/rounded_rect/ellipse." },
+                    "y": { "type": "number", "description": "Top logical Y for rect/rounded_rect/ellipse." },
+                    "width": { "type": "number", "description": "Width in logical px for rect/rounded_rect/ellipse." },
+                    "height": { "type": "number", "description": "Height in logical px for rect/rounded_rect/ellipse." },
+                    "cx": { "type": "number", "description": "Center logical X for circle/ellipse." },
+                    "cy": { "type": "number", "description": "Center logical Y for circle/ellipse." },
+                    "radius": { "type": "number", "description": "Radius in logical px for circle or corner radius for rounded_rect." },
+                    "rx": { "type": "number", "description": "Horizontal radius for ellipse." },
+                    "ry": { "type": "number", "description": "Vertical radius for ellipse." },
+                    "head_size": { "type": "number", "description": "Arrowhead wing length in logical px (default 16)." },
+                    "modifiers": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional keys held during the stroke (e.g. ['shift'], ['alt'], ['space']). Released automatically."
+                    },
+                    "duration": { "type": "number", "description": "Total stroke duration in seconds (default 0.35)." },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default 'left')." },
+                    "physical_mouse": { "type": "boolean", "description": "Optional override: set true when a WebGL/custom paint canvas requires real foreground HID drag during the stroke (physical cursor auto-restores afterward)." },
+                    "show_hud": { "type": "boolean", "description": "Show Z-ordered HUD overlay and simulated cursor trail during drawing (default true)." }
+                }
+            }
+        },
+        {
             "name": "desktop_batch",
-            "description": "Execute a multi-step declarative JSON sequence of desktop & multi-app actions in one round-trip (open_app, inspect_ui, find_text, click_text, wait_text, click_element, click, double_click, right_click, move_to, drag_to, scroll, write, paste_text, press, hotkey, wait_change, wait_stable, sleep, screenshot, clear_hud).",
+            "description": "Execute a multi-step declarative JSON sequence of desktop & multi-app actions in one round-trip (open_app, inspect_ui, find_text, click_text, wait_text, click_element, click, double_click, right_click, move_to, drag_to, draw, draw_path, draw_shape, scroll, write, paste_text, press, key_down, key_up, hotkey, wait_change, wait_stable, sleep, screenshot, clear_hud).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -349,6 +396,14 @@ impl McpState {
                     .get("annotate_som")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let grid = args
+                    .get("annotate_grid")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let grid_step = args
+                    .get("grid_step")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(100) as i32;
                 let skip_unchanged = args
                     .get("skip_if_unchanged")
                     .and_then(Value::as_bool)
@@ -378,6 +433,7 @@ impl McpState {
                         let _ = self.read_ctrl.check_frame_unchanged(&key, &raw, -1.0);
                     }
                     let mut out_img = raw;
+                    let logical = Some((target.bounds.width, target.bounds.height));
                     let mut summary = format!(
                         "Captured window \"{}\" (wid={}, pid={}, logical {}x{}, image {}x{})",
                         target.owner,
@@ -390,13 +446,16 @@ impl McpState {
                     );
                     if som {
                         let els = target.elements(120, false);
-                        out_img = draw_set_of_marks(
-                            &out_img,
-                            &els,
-                            Some((target.bounds.width, target.bounds.height)),
-                        );
+                        out_img = draw_set_of_marks(&out_img, &els, logical);
                         summary.push('\n');
                         summary.push_str(&crate::vision_tools::format_elements_table(&els, 80));
+                    }
+                    if grid {
+                        out_img = draw_coordinate_grid(&out_img, logical, grid_step);
+                        summary.push_str(&format!(
+                            "\n[Coordinate Grid: step={} logical window px — pass grid numbers directly to desktop_draw / click / drag_to]",
+                            grid_step.clamp(25, 500)
+                        ));
                     }
                     (out_img, key, summary)
                 } else if let Some(wid) = wid_opt {
@@ -412,8 +471,22 @@ impl McpState {
                     } else {
                         let _ = self.read_ctrl.check_frame_unchanged(&key, &raw, -1.0);
                     }
-                    let meta = format!("Captured window wid={wid} ({}x{})", raw.width(), raw.height());
-                    (raw, key, meta)
+                    let logical = self
+                        .read_ctrl
+                        .list_windows(false)
+                        .into_iter()
+                        .find(|w| w.window_id == wid)
+                        .map(|w| (w.bounds.width, w.bounds.height));
+                    let mut out_img = raw;
+                    let mut meta = format!("Captured window wid={wid} ({}x{})", out_img.width(), out_img.height());
+                    if grid {
+                        out_img = draw_coordinate_grid(&out_img, logical, grid_step);
+                        meta.push_str(&format!(
+                            "\n[Coordinate Grid: step={} logical window px — pass grid numbers directly to desktop_draw / click / drag_to]",
+                            grid_step.clamp(25, 500)
+                        ));
+                    }
+                    (out_img, key, meta)
                 } else {
                     let region = args.get("region").and_then(Value::as_array).and_then(|arr| {
                         if arr.len() == 4 {
@@ -442,13 +515,69 @@ impl McpState {
                     } else {
                         let _ = self.read_ctrl.check_frame_unchanged(&key, &raw, -1.0);
                     }
-                    let meta = format!("Captured desktop {key} ({}x{})", raw.width(), raw.height());
-                    (raw, key, meta)
+                    let logical = match region {
+                        Some(r) => Some((r.width, r.height)),
+                        None => Some(self.read_ctrl.screen_size()),
+                    };
+                    let mut out_img = raw;
+                    let mut meta = format!("Captured desktop {key} ({}x{})", out_img.width(), out_img.height());
+                    if grid {
+                        out_img = draw_coordinate_grid(&out_img, logical, grid_step);
+                        meta.push_str(&format!(
+                            "\n[Coordinate Grid: step={} logical screen px — pass grid numbers directly to desktop_draw / click / drag_to]",
+                            grid_step.clamp(25, 500)
+                        ));
+                    }
+                    (out_img, key, meta)
                 };
 
                 let _ = cache_key;
                 let img_block = image_content_block(&img, max_width)?;
                 Ok(vec![text_content_block(meta_text), img_block])
+            }
+            "desktop_draw" => {
+                let shape = args
+                    .get("shape")
+                    .and_then(Value::as_str)
+                    .unwrap_or("path");
+                let strokes = generate_shape_strokes(shape, args)?;
+                let duration = args.get("duration").and_then(Value::as_f64).unwrap_or(0.35);
+                let button = args.get("button").and_then(Value::as_str).unwrap_or("left");
+                let modifiers: Vec<String> = args
+                    .get("modifiers")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let physical_override = args.get("physical_mouse").and_then(Value::as_bool);
+                let show_hud = args
+                    .get("show_hud")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                self.action_ctrl.set_hud(show_hud);
+
+                let app_opt = args.get("app").and_then(Value::as_str).filter(|s| !s.is_empty());
+                let (samples, target_label) = if let Some(app_name) = app_opt {
+                    let mut target = self.action_ctrl.app(app_name, false, true)?;
+                    let n = target.draw_strokes(&strokes, duration, button, &modifiers, physical_override)?;
+                    (n, target.owner)
+                } else {
+                    let n = self.action_ctrl.draw_strokes(&strokes, duration, button, &modifiers, physical_override)?;
+                    (n, "screen".to_string())
+                };
+                let payload = json!({
+                    "app": target_label,
+                    "shape": shape,
+                    "strokes": strokes.len(),
+                    "samples_emitted": samples,
+                    "modifiers": modifiers
+                });
+                Ok(vec![text_content_block(
+                    serde_json::to_string_pretty(&payload).unwrap_or_default(),
+                )])
             }
             "desktop_batch" => {
                 let steps = args
@@ -576,7 +705,7 @@ pub fn run_mcp_server() -> Result<(), String> {
                         },
                         "serverInfo": {
                             "name": "computer-use",
-                            "version": "2.0.0"
+                            "version": "2.1.0"
                         }
                     }
                 })

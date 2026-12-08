@@ -121,14 +121,16 @@ jobs:
           TAG_NAME: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
         run: |
           cat > release_notes.md <<'EOF'
-          ## Computer Use v2.0.0 — 100% 纯 Rust 零依赖原生引擎
+          ## Computer Use v2.1.0 — 纯 Rust 零依赖原生引擎 + 画板/白板绘图增强套件
 
-          ### 核心升级亮点
-          - **彻底告别 Python 环境**：单原生二进制直接运行，终端用户**无需安装 Python、Rust、`.venv` 或任何 `pip` 依赖**，下载解压双击即用。
-          - **三平台预编译全覆盖**：内置 `darwin-arm64`（Apple Silicon）、`darwin-x64`（Intel Mac）与 `win32-x64`（静态链接 CRT，无需 VC++ 运行库）。
-          - **免截图极速操控 & 系统离线 OCR**：保留并原生加速了 macOS `AXUIElement` / Windows 控件树检查、Apple `Vision.framework` / Windows WinRT `OcrEngine` 离线中英文 OCR、帧差去重、Set-of-Marks `[1][2]` 标注与纯 Rust ZNCC 图标模板匹配。
-          - **零抢占后台协同 & Z 轴跟随 HUD**：不劫持物理鼠标、不抢前台焦点、不污染剪贴板；支持多应用同时协同，每窗口独立 Z 轴精准叠加控制胶囊、边框与窗口内模拟 AI 光标，自动从截图中隐藏。
-          - **10 个 MCP 工具 + 内置 Rhai 脚本沙箱**：新增声明式多步 `desktop_batch`，并将 `desktop_exec` 升级为纯 Rust 内嵌持久化 Rhai 脚本引擎（支持多轮变量状态与多应用协同）。
+          ### 新增能力（v2.1.0 画板与设计师场景增强）
+          - **空白画布逻辑坐标网格标尺（`annotate_grid` / `grid_step`）**：`desktop_screenshot`、`desktop_batch`、`desktop_exec` 与 CLI 新增可选半透明坐标网格标尺叠加（自动适配 Retina 2x / 高 DPI 逻辑坐标，在白底与深色画布均清晰可读），让模型在无文字画板上也能一眼锁定精确落笔点。
+          - **11 号专用 MCP 工具 `desktop_draw`（多点连续笔触 & 几何图形 & 矢量框选）**：支持一笔连续滑过任意折线/自由手绘路径、Catmull-Rom 平滑曲线（`smooth_curve=true`）、精确无弧度直线/矩形/圆角矩形/正圆/椭圆/箭头，以及适配 Figma/PS/画图工具的 `drag_box` 框选拖拽与可选 `physical_mouse=true`（画完自动归位用户物理光标）。
+          - **全平台修饰键伴随拖拽与滚轮缩放**：支持 `Shift+拖拽`（正圆/正方形/水平垂直线）、`Alt/Option+拖拽`（中心绘制/复制）、`Space+拖拽`（抓手平移画布）、`Cmd/Ctrl+滚轮`（缩放画布）及 `key_down` / `key_up`，并通过异常安全保护保证修饰键永不卡键。
+
+          ### 纯 Rust 零依赖架构特性
+          - **彻底告别 Python 环境**：单原生二进制覆盖 `darwin-arm64`、`darwin-x64` 与 `win32-x64`（静态链接 CRT，无需 Python / Rust / VC++ 运行库）。
+          - **零截图极速定位 & 零抢占后台协同**：保留原生控件树（macOS `AXUIElement` / Windows `EnumChildWindows`）、系统原生离线中英文 OCR（Apple `Vision.framework` / WinRT `OcrEngine`）、Z 轴跟随 60 FPS 多应用 HUD 与内嵌持久化 Rhai 脚本沙箱。
 
           ### 快速安装
           - **一键包（推荐）**：下载下方 `computer-use-plugin.zip` 解压后：
