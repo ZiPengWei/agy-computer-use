@@ -51,6 +51,34 @@ _ACTIONABLE_ROLES = frozenset(
     }
 )
 
+_ROLE_SHORT_MAP: dict[str, str] = {
+    "AXButton": "Button",
+    "AXTextField": "TextField",
+    "AXTextArea": "TextArea",
+    "AXSearchField": "SearchField",
+    "AXCheckBox": "CheckBox",
+    "AXRadioButton": "RadioButton",
+    "AXPopUpButton": "PopUpButton",
+    "AXComboBox": "ComboBox",
+    "AXMenuItem": "MenuItem",
+    "AXMenuButton": "MenuButton",
+    "AXTab": "Tab",
+    "AXLink": "Link",
+    "AXCell": "Cell",
+    "AXRow": "Row",
+    "AXIncrementor": "Stepper",
+    "AXSlider": "Slider",
+    "AXDisclosureTriangle": "Disclosure",
+    "AXStaticText": "Text",
+}
+
+_SKIP_SCAN_ROLES = frozenset(
+    {"AXScrollBar", "AXSplitter", "AXValueIndicator", "AXMatte"}
+)
+
+_ZERO_AX_STRIKES: dict[int, tuple[int, float]] = {}
+_ZERO_AX_TTL_SEC = 120.0
+
 _UTF8_ENCODING = 0x08000100
 _AX_VALUE_CGPOINT = 1
 _AX_VALUE_CGSIZE = 2
@@ -99,6 +127,12 @@ class _AXBridge:
 
         self.cf.CFRetain.argtypes = [ctypes.c_void_p]
         self.cf.CFRetain.restype = ctypes.c_void_p
+
+        self.cf.CFGetTypeID.argtypes = [ctypes.c_void_p]
+        self.cf.CFGetTypeID.restype = ctypes.c_ulong
+        self.cf.CFStringGetTypeID.argtypes = []
+        self.cf.CFStringGetTypeID.restype = ctypes.c_ulong
+        self._cf_string_type_id = int(self.cf.CFStringGetTypeID())
 
         self.kCFBooleanTrue = ctypes.c_void_p.in_dll(self.cf, "kCFBooleanTrue").value
 
@@ -190,6 +224,8 @@ class _AXBridge:
 
     def read_cfstr(self, ref: int) -> str:
         if not ref:
+            return ""
+        if int(self.cf.CFGetTypeID(ref)) != self._cf_string_type_id:
             return ""
         buf = ctypes.create_string_buffer(2048)
         if self.cf.CFStringGetCString(ref, buf, len(buf), _UTF8_ENCODING):
@@ -765,3 +801,165 @@ def post_key_to_pid(
         utf16_len = len(unicode_char.encode("utf-16-le")) // 2
         Quartz.CGEventKeyboardSetUnicodeString(ev, utf16_len, unicode_char)
     Quartz.CGEventPostToPid(int(pid), ev)
+
+
+def is_zero_ax_window(window_id: int) -> bool:
+    """Return True if a window repeatedly returned 0 interactive AX elements (e.g. GPU canvas)."""
+    entry = _ZERO_AX_STRIKES.get(int(window_id))
+    if entry is None:
+        return False
+    strikes, updated_at = entry
+    if (time.monotonic() - updated_at) > _ZERO_AX_TTL_SEC:
+        _ZERO_AX_STRIKES.pop(int(window_id), None)
+        return False
+    return strikes >= 2
+
+
+def clear_zero_ax_cache(window_id: int | None = None) -> None:
+    if window_id is None:
+        _ZERO_AX_STRIKES.clear()
+    else:
+        _ZERO_AX_STRIKES.pop(int(window_id), None)
+
+
+def ax_scan_window_elements(
+    pid: int,
+    window_id: int,
+    *,
+    bounds: dict[str, int],
+    max_elements: int = 120,
+    include_static_text: bool = True,
+) -> list[dict[str, Any]]:
+    """Scan a macOS app window's AXUIElement tree into numbered window-local UI elements (0 screenshots!)."""
+    if pid <= 0:
+        return []
+    try:
+        bridge = _get_bridge()
+    except Exception:
+        return []
+
+    ax_app = int(bridge.ax.AXUIElementCreateApplication(int(pid)) or 0)
+    if not ax_app:
+        return []
+
+    wx = int(bounds.get("x", 0))
+    wy = int(bounds.get("y", 0))
+    ww = max(1, int(bounds.get("width", 1)))
+    wh = max(1, int(bounds.get("height", 1)))
+    win_area = float(ww * wh)
+
+    ax_win = 0
+    collected: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, int, int]] = set()
+    interactive_count = 0
+    visited = 0
+    max_nodes = 800
+    max_depth = 14
+
+    keep_roles = _ACTIONABLE_ROLES | _EDITABLE_ROLES | {"AXSlider"}
+
+    def _walk(elem: int, depth: int) -> None:
+        nonlocal visited, interactive_count
+        if visited >= max_nodes or depth > max_depth or not elem:
+            return
+        visited += 1
+
+        raw_role = bridge.attr_str(elem, "AXRole")
+        if raw_role in _SKIP_SCAN_ROLES:
+            return
+
+        rect = bridge.attr_rect(elem)
+        if depth > 0 and rect is not None:
+            rx, ry, rw, rh = rect
+            if rw > 0.0 and rh > 0.0:
+                if (
+                    rx + rw < wx - 6
+                    or rx > wx + ww + 6
+                    or ry + rh < wy - 6
+                    or ry > wy + wh + 6
+                ):
+                    return
+
+        if depth > 0 and rect is not None:
+            rx, ry, rw, rh = rect
+            is_inter = raw_role in keep_roles
+            is_static = include_static_text and raw_role == "AXStaticText"
+            if (is_inter or is_static) and rw >= 6.0 and rh >= 6.0:
+                area_ratio = (rw * rh) / win_area
+                if area_ratio < 0.85 or raw_role in _EDITABLE_ROLES:
+                    title = bridge.attr_str(elem, "AXTitle").strip()
+                    desc = bridge.attr_str(elem, "AXDescription").strip()
+                    val = bridge.attr_str(elem, "AXValue").strip()[:100]
+                    placeholder = bridge.attr_str(elem, "AXPlaceholderValue").strip()
+                    help_txt = bridge.attr_str(elem, "AXHelp").strip()
+
+                    label = (
+                        title
+                        or desc
+                        or placeholder
+                        or help_txt
+                        or (val if is_static else "")
+                    )
+                    if label or val or (is_inter and rw <= 120.0 and rh <= 80.0):
+                        gx = int(round(rx))
+                        gy = int(round(ry))
+                        gw = int(round(rw))
+                        gh = int(round(rh))
+                        lx = max(0, min(ww - 1, gx - wx))
+                        ly = max(0, min(wh - 1, gy - wy))
+                        lw = max(1, min(ww - lx, gw))
+                        lh = max(1, min(wh - ly, gh))
+                        short_role = _ROLE_SHORT_MAP.get(raw_role, raw_role.removeprefix("AX") or "Control")
+                        dedup_key = (short_role, label, lx // 10, ly // 10)
+                        if dedup_key not in seen_keys:
+                            seen_keys.add(dedup_key)
+                            if is_inter:
+                                interactive_count += 1
+                            collected.append(
+                                {
+                                    "role": short_role,
+                                    "raw_role": raw_role,
+                                    "label": label,
+                                    "value": val,
+                                    "bounds": {"x": lx, "y": ly, "width": lw, "height": lh},
+                                    "center": {"x": lx + lw // 2, "y": ly + lh // 2},
+                                    "screen_bounds": {"x": gx, "y": gy, "width": gw, "height": gh},
+                                    "screen_center": {"x": gx + gw // 2, "y": gy + gh // 2},
+                                }
+                            )
+
+        children_ref = bridge.copy_attr(elem, "AXChildren")
+        if not children_ref:
+            return
+        try:
+            cnt = bridge.cf.CFArrayGetCount(children_ref)
+            for i in range(cnt):
+                if visited >= max_nodes:
+                    break
+                ch = int(bridge.cf.CFArrayGetValueAtIndex(children_ref, i) or 0)
+                if ch:
+                    _walk(ch, depth + 1)
+        finally:
+            bridge.release(children_ref)
+
+    try:
+        ax_win = _find_ax_window(bridge, ax_app, window_id, bounds=bounds)
+        if ax_win:
+            _walk(ax_win, 0)
+    except Exception:
+        pass
+    finally:
+        bridge.release(ax_win)
+        bridge.release(ax_app)
+
+    if interactive_count == 0 and window_id > 0:
+        prev_strikes = _ZERO_AX_STRIKES.get(int(window_id), (0, 0.0))[0]
+        _ZERO_AX_STRIKES[int(window_id)] = (prev_strikes + 1, time.monotonic())
+    elif window_id > 0:
+        _ZERO_AX_STRIKES.pop(int(window_id), None)
+
+    collected.sort(key=lambda e: (e["bounds"]["y"] // 14, e["bounds"]["x"]))
+    trimmed = collected[: max(1, int(max_elements))]
+    for idx, item in enumerate(trimmed, start=1):
+        item["id"] = idx
+    return trimmed

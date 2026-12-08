@@ -30,6 +30,8 @@ from .macos_ax import (
     annotate_windows_z_order,
     ax_click_in_window,
     ax_insert_text_in_window,
+    ax_scan_window_elements,
+    is_zero_ax_window,
     post_key_to_pid,
     post_mouse_to_pid,
     post_scroll_to_pid,
@@ -418,6 +420,78 @@ class MacOSDesktop:
     ) -> list[AppTarget]:
         """Bind multiple apps simultaneously for collaborative multi-app automation."""
         return [self.app(q, launch=launch, background=background) for q in queries]
+
+    def is_zero_ax_window(self, window_id: int) -> bool:
+        return is_zero_ax_window(window_id)
+
+    def scan_window_elements(
+        self,
+        window_id_or_app: int | str,
+        *,
+        max_elements: int = 120,
+        include_static_text: bool = True,
+    ) -> list[dict[str, Any]]:
+        win = self.resolve_app_window(window_id_or_app)
+        if win is None:
+            return []
+        return ax_scan_window_elements(
+            int(win["pid"]),
+            int(win["window_id"]),
+            bounds=win["bounds"],
+            max_elements=max_elements,
+            include_static_text=include_static_text,
+        )
+
+    def _resolve_target_for_helper(self, app: str | int | None, *, launch: bool = False) -> AppTarget:
+        query: str | int | None = app
+        if query is None:
+            win = self._resolve_active_target_window()
+            if win is None:
+                raise RuntimeError("No target or active app window found.")
+            query = int(win["window_id"])
+        return self.app(query, launch=launch, background=True)
+
+    def inspect_ui(
+        self,
+        app: str | int | None = None,
+        *,
+        include_ocr: bool = False,
+        max_elements: int = 120,
+        launch: bool = False,
+    ) -> dict[str, Any]:
+        return self._resolve_target_for_helper(app, launch=launch).inspect_ui(
+            include_ocr=include_ocr, max_elements=max_elements
+        )
+
+    def find_text(
+        self,
+        query: str,
+        app: str | int | None = None,
+        *,
+        match: str = "contains",
+        include_ax: bool = True,
+        include_ocr: bool = True,
+        fuzzy: bool = True,
+    ) -> list[dict[str, Any]]:
+        return self._resolve_target_for_helper(app, launch=False).find_text(
+            query, match=match, include_ax=include_ax, include_ocr=include_ocr, fuzzy=fuzzy
+        )
+
+    def click_text(
+        self,
+        query: str,
+        app: str | int | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self._resolve_target_for_helper(app, launch=False).click_text(query, **kwargs)
+
+    def wait_text(
+        self,
+        query: str,
+        app: str | int | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self._resolve_target_for_helper(app, launch=False).wait_text(query, **kwargs)
 
     def _resolve_window_for_point(self, lx: float, ly: float) -> dict[str, Any] | None:
         wins = self.list_windows(on_screen_only=True)
