@@ -69,7 +69,7 @@ async def desktop_permissions(request_prompt: bool = False) -> str:
 
 @mcp.tool()
 async def desktop_windows(on_screen_only: bool = True) -> str:
-    """List visible desktop windows (owner, title, bounds, pid) and the active app."""
+    """List visible desktop windows (owner, title, bounds, pid, z_index, occluded) and the active app."""
     w, h = _desktop.size()
     cx, cy = _desktop.position()
     result = {
@@ -85,15 +85,33 @@ async def desktop_windows(on_screen_only: bool = True) -> str:
 @mcp.tool()
 async def desktop_screenshot(
     region: list[int] | None = None,
+    app: str | None = None,
+    window_id: int | None = None,
 ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
-    """Capture the live desktop (or [x, y, width, height] region) and return PNG + metadata."""
-    reg_tuple: tuple[int, int, int, int] | None = None
-    if region is not None:
-        if len(region) != 4:
-            raise ValueError("region must be a 4-integer list: [x, y, width, height].")
-        reg_tuple = (int(region[0]), int(region[1]), int(region[2]), int(region[3]))
+    """Capture the live desktop, a [x, y, w, h] region, OR a specific background app window.
 
-    img = _desktop.screenshot(region=reg_tuple)
+    When `app` (e.g. "Calculator") or `window_id` is passed, captures that exact app window
+    directly (~120ms) even if it is covered underneath other foreground windows, returning
+    window-local coordinates (`coordinate_space: "window"`).
+    """
+    target_query: int | str | None = window_id if window_id is not None else app
+    target_win: dict[str, Any] | None = None
+
+    if target_query is not None:
+        target_win = _desktop.resolve_app_window(target_query)
+        if target_win is None:
+            raise ValueError(f"Target app window not found: {target_query!r}")
+        img = _desktop.screenshot_window(int(target_win["window_id"]))
+        coord_space = "window"
+    else:
+        reg_tuple: tuple[int, int, int, int] | None = None
+        if region is not None:
+            if len(region) != 4:
+                raise ValueError("region must be a 4-integer list: [x, y, width, height].")
+            reg_tuple = (int(region[0]), int(region[1]), int(region[2]), int(region[3]))
+        img = _desktop.screenshot(region=reg_tuple)
+        coord_space = "screen"
+
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     png_bytes = buf.getvalue()
@@ -106,15 +124,18 @@ async def desktop_screenshot(
 
     lw, lh = _desktop.size()
     cx, cy = _desktop.position()
-    meta = {
+    meta: dict[str, Any] = {
         "platform": current_platform_name(),
         "path": str(out_path),
+        "coordinate_space": coord_space,
         "image_size": {"width": img.width, "height": img.height},
         "logical_screen_size": {"width": lw, "height": lh},
         "cursor": {"x": cx, "y": cy},
         "active_app": _desktop.active_app(),
         "permissions": check_platform_permissions(prompt=False),
     }
+    if target_win is not None:
+        meta["target_window"] = target_win
     return [
         mcp_types.TextContent(type="text", text=json.dumps(meta, ensure_ascii=False, indent=2)),
         mcp_types.ImageContent(type="image", data=b64, mimeType="image/png"),
@@ -129,11 +150,12 @@ async def desktop_exec(
     """Run Python directly on the live computer desktop in a persistent session.
 
     Variables persist across calls in `globals()` for the same `session_id`.
-    Available objects: `pyautogui`, `desktop`, `time`, `os`, `subprocess`,
-    `json`, `Path`, `Image`, `log(value)`, and `display(PIL_image)`.
-    The live app-control badge and 60 FPS smooth simulated mouse cursor are
-    enabled automatically (excluded from screenshots); toggle with
-    `desktop.set_hud(False)` or `desktop.SMOOTH_MOVE = False` / `duration=0`.
+    Available objects: `desktop`, `pyautogui`, `AppTarget`, `time`, `os`,
+    `subprocess`, `json`, `Path`, `Image`, `log(value)`, and `display(PIL_image)`.
+    By default (`USE_PHYSICAL_MOUSE = False`), AI never moves the user's physical
+    mouse or steals foreground focus. Prefer `app = desktop.app("AppName")` or
+    multi-app `a, b = desktop.apps("App1", "App2")` for background window screenshots
+    (`app.screenshot()`), window-scoped simulated AI cursors, and Z-ordered HUD overlays.
     Keep `pyautogui.FAILSAFE = True` enabled.
     """
     result = await _session_manager.execute(session_id, code)

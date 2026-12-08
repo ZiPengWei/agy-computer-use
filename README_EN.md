@@ -3,7 +3,7 @@
   <h1>Computer Use</h1>
   <p><strong>Cross-Platform Native Desktop Control Plugin for Antigravity</strong></p>
   <p>No Web UI · No Browser Sandbox Isolation · Zero External API Keys · Native macOS &amp; Windows</p>
-  <p>v1.2.0 | MIT License | Antigravity 2.0+ | Python &gt;= 3.10 | macOS / Windows</p>
+  <p>v1.3.0 | MIT License | Antigravity 2.0+ | Python &gt;= 3.10 | macOS / Windows</p>
   <p><a href="README.md">简体中文</a> | <strong>English</strong></p>
   <p>
     <a href="#option-1-one-prompt-agent-auto-install-recommended">Agent Auto-Install</a> |
@@ -91,18 +91,18 @@ When enabled, the plugin exposes the `computer-use` skill and the local Stdio MC
 | Tool | Description |
 | :--- | :--- |
 | `desktop_permissions` | Check OS desktop capture & input permissions (supports `request_prompt=True` on macOS) |
-| `desktop_screenshot` | Capture the live desktop (full screen or `[x, y, w, h]` region) and return native PNG + metadata |
-| `desktop_windows` | List visible on-screen windows (`owner`, `title`, `bounds`, `pid`) and the active app |
-| `desktop_exec` | Execute Python directly on the live desktop in a persistent `session_id` with `pyautogui`, `desktop`, `log()`, and `display()` |
+| `desktop_screenshot` | Capture the full desktop, a `[x, y, w, h]` region, or pass `app` / `window_id` for fast (~120ms) **per-window background capture** even when occluded |
+| `desktop_windows` | List visible on-screen windows (`owner`, `title`, `bounds`, `pid`, `z_index`, `occluded`) and the active app |
+| `desktop_exec` | Execute Python directly in a persistent `session_id` with `desktop`, `desktop.app()` / `desktop.apps()`, `pyautogui`, `log()`, and `display()` |
 | `desktop_close_session` | Clear and close a persistent desktop session |
 
 ### Key Highlights
-- **Live Target App Control Badge**: Automatically detects which application window is being controlled, highlighting it with a soft glowing border and anchoring a top-left floating pill badge (`● 正在控制 · <App>`) with live action status across multi-monitor setups (click-through, non-focus-stealing, auto-fades when idle).
-- **60 FPS Smooth Simulated AI Cursor**: Smooth cubic-eased mouse glide with subtle natural arc, visible simulated AI pointer + `AI` tag, fading comet trail, and expanding click / double-click / right-click ripples. Excluded from AI screenshots via OS capture isolation (`NSWindowSharingNone` on macOS, `WDA_EXCLUDEFROMCAPTURE` on Windows). Toggle anytime via `desktop.set_hud(False)`, `desktop.SMOOTH_MOVE = False`, or `duration=0`.
-- **Native Cross-Platform Backends**: macOS uses native `Quartz` / `AppKit` / `Pillow` with automatic Retina logical coordinate mapping; Windows uses native Win32 `ctypes.windll.user32` (DPI-aware), `PIL.ImageGrab`, and Unicode `SendInput`.
-- **Persistent Multi-Turn State**: Preserves Python `globals()` and live desktop state across tool calls (`screenshot → act → screenshot to verify`).
-- **Unicode & Clipboard Helpers**: Built-in `desktop.paste_text(...)` (`Cmd+V` on macOS, `Ctrl+V` on Windows) plus direct Unicode typing.
-- **Physical Corner Fail-Safe**: Keeps `pyautogui.FAILSAFE = True` enabled — moving your mouse to the top-left corner `(0, 0)` immediately aborts execution.
+- **Zero Physical Mouse Hijack & Non-Intrusive Background Control**: By default (`USE_PHYSICAL_MOUSE = False`), AI never moves your real physical cursor, never steals foreground focus (`open -g` / `SW_SHOWNOACTIVATE`), and never clobbers your clipboard — keep working in any foreground app while AI controls target apps in the background.
+- **Window-Scoped Simulated AI Cursor & True Z-Order Layering**: Each controlled app gets its own in-window 60 FPS simulated AI cursor (strictly clipped inside the app's window bounds), glowing border, and top-left pill badge anchored directly above that specific window (`NSNormalWindowLevel` + `orderWindow_relativeTo_` on macOS; non-topmost `SetWindowPos` on Windows). When you cover a controlled app with another window, its border, badge, and simulated cursor naturally stay underneath instead of floating on top.
+- **Simultaneous Multi-App Collaboration & Occluded Window Capture**: Bind multiple apps at once via `desktop.apps("App1", "App2")` and capture covered background windows in ~120ms (`app.screenshot()` / `desktop_screenshot(app=...)`), with distinct color-coded collaborative badges (`● 协同控制 [1/2] · ...`).
+- **OS Capture Isolation & Flexible Controls**: Overlays are invisible to AI screenshots (`NSWindowSharingNone` on macOS, `WDA_EXCLUDEFROMCAPTURE` on Windows); toggle anytime via `desktop.set_hud(False)`, `desktop.SMOOTH_MOVE = False`, or `desktop.USE_PHYSICAL_MOUSE = True`.
+- **Native Cross-Platform Backends**: macOS uses native `Quartz` / `AppKit` / `AXUIElement` / `CGEventPostToPid` / `screencapture` with automatic Retina scaling; Windows uses Win32 `PostMessageW` / `PrintWindow` / `ctypes.windll.user32` (DPI-aware).
+- **Physical Corner Fail-Safe**: Keeps `pyautogui.FAILSAFE = True` enabled — slamming your physical mouse to the top-left corner `(0, 0)` immediately aborts automation.
 
 ---
 

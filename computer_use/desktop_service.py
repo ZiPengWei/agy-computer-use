@@ -32,6 +32,7 @@ from urllib.parse import unquote, urlparse
 
 from PIL import Image
 
+from .app_target import AppTarget
 from .hud import stop_hud_daemon
 from .platform_desktop import (
     PyAutoGUICompat,
@@ -168,6 +169,7 @@ class DesktopSessionManager:
                 "__builtins__": __builtins__,
                 "desktop": desktop,
                 "pyautogui": pyautogui,
+                "AppTarget": AppTarget,
                 "Image": Image,
                 "Path": Path,
                 "asyncio": asyncio,

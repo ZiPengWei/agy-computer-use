@@ -94,10 +94,12 @@ def main() -> None:
             if turn_index == 0:
                 code = (
                     "saved_size = pyautogui.size()\n"
+                    "phys_pos_before = desktop.physical_position()\n"
                     "wins_before = desktop.list_windows()\n"
                     "was_calc_open = any(w['owner'] in ('Calculator', '计算器') for w in wins_before)\n"
                     "log({'turn': 1, 'screen_size': list(saved_size), 'active_app': desktop.active_app(), "
                     "'window_count': len(wins_before), 'was_calc_open': was_calc_open, "
+                    "'phys_pos_before': list(phys_pos_before), "
                     "'permissions': desktop.check_permissions()})\n"
                     "display(pyautogui.screenshot())\n"
                 )
@@ -122,14 +124,21 @@ def main() -> None:
                     "    time.sleep(0.15)\n"
                     "perms = desktop.check_permissions()\n"
                     "moved_to_calc = False\n"
+                    "target_xy = None\n"
                     "if calc_win and perms.get('accessibility'):\n"
                     "    b = calc_win['bounds']\n"
-                    "    pyautogui.moveTo(b['x'] + b['width'] // 2, b['y'] + b['height'] // 2, duration=0.1)\n"
+                    "    target_xy = [b['x'] + b['width'] // 2, b['y'] + b['height'] // 2]\n"
+                    "    pyautogui.moveTo(target_xy[0], target_xy[1], duration=0.1)\n"
                     "    moved_to_calc = True\n"
+                    "phys_pos_after = desktop.physical_position()\n"
+                    "virt_pos_after = desktop.position()\n"
                     "log({'turn': 2, 'reused_screen_size': list(saved_size), 'was_calc_open': was_calc_open, "
                     "'calc_window_found': calc_win is not None, "
                     "'calc_bounds': calc_win['bounds'] if calc_win else None, "
-                    "'moved_to_calc': moved_to_calc})\n"
+                    "'moved_to_calc': moved_to_calc, "
+                    "'use_physical_mouse': desktop.USE_PHYSICAL_MOUSE, "
+                    "'target_xy': target_xy, 'virt_pos_after': list(virt_pos_after), "
+                    "'phys_pos_before': list(phys_pos_before), 'phys_pos_after': list(phys_pos_after)})\n"
                     "display(pyautogui.screenshot())\n"
                 )
                 return DriverDecision(
@@ -179,9 +188,20 @@ def main() -> None:
         assert t1["screen_size"] == [logical_w, logical_h], t1
         assert t2["reused_screen_size"] == [logical_w, logical_h], t2
         assert t2["calc_window_found"] is True, f"Calculator window not found on desktop: {t2}"
+        assert t2["use_physical_mouse"] is False, f"Expected USE_PHYSICAL_MOUSE=False by default: {t2}"
+        if t2.get("target_xy"):
+            tx, ty = t2["target_xy"]
+            vx, vy = t2["virt_pos_after"]
+            assert abs(vx - tx) <= 2 and abs(vy - ty) <= 2, f"Virtual cursor did not reach target: {t2}"
+            pbx, pby = t2["phys_pos_before"]
+            pax, pay = t2["phys_pos_after"]
+            if abs(pbx - tx) > 30 or abs(pby - ty) > 30:
+                assert abs(pax - tx) > 10 or abs(pay - ty) > 10, (
+                    f"Physical mouse unexpectedly jumped to AI target: {t2}"
+                )
         assert t3["reused_screen_size"] == [logical_w, logical_h], t3
 
-        print(f"[PASS] 真实桌面窗口检测通过 (Calculator bounds={t2['calc_bounds']})")
+        print(f"[PASS] 真实桌面窗口检测通过 (Calculator bounds={t2['calc_bounds']}, 虚拟光标={t2['virt_pos_after']}, 零物理鼠标抢占)")
         for idx, shot in enumerate(result.screenshots, start=1):
             assert shot.detail == "original", shot
             assert shot.width >= logical_w and shot.height >= logical_h, shot

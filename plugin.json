@@ -1,14 +1,14 @@
 {
   "name": "computer-use",
   "displayName": "Computer Use",
-  "version": "1.2.0",
-  "description": "跨平台（macOS / Windows）直接观察并操控本机真实电脑桌面：支持目标应用左上角实时控制标识、60 FPS 平滑模拟鼠标轨迹与点击波纹、全屏与区域截屏、高分屏坐标精准点击拖拽、中英文键盘输入及本机应用窗口控制。",
+  "version": "1.3.0",
+  "description": "跨平台（macOS / Windows）后台无抢占桌面直控插件：不移动用户物理鼠标、不抢前台焦点，支持多应用同时协同控制、按窗口后台极速截屏、窗口内限定模拟 AI 光标，以及跟随目标窗口 Z 轴层级的控制标识与高亮框。",
   "logo": "assets/logo.png",
   "homepage": "https://github.com/ZiPengWei/agy-computer-use",
   "repository": "https://github.com/ZiPengWei/agy-computer-use",
   "suggestedPrompts": [
     "截屏看看我现在电脑桌面上打开了哪些应用窗口",
-    "帮我控制电脑打开浏览器并进入 Google 页面",
-    "检查本机桌面控制权限，并帮我打开计算器"
+    "在后台打开计算器帮我算 128 × 64，不要打断我当前的鼠标和窗口",
+    "同时协同控制计算器和文本编辑，把计算结果写进文本编辑里"
   ]
 }

@@ -35,6 +35,7 @@ def create_desktop(
     pause: float = 0.05,
     show_hud: bool = True,
     smooth_move: bool = True,
+    use_physical_mouse: bool = False,
 ) -> Any:
     """Instantiate the native desktop controller for the current OS."""
     if sys.platform == "darwin":
@@ -45,6 +46,7 @@ def create_desktop(
             pause=pause,
             show_hud=show_hud,
             smooth_move=smooth_move,
+            use_physical_mouse=use_physical_mouse,
         )
     if sys.platform == "win32":
         from .windows_desktop import WindowsDesktop
@@ -54,6 +56,7 @@ def create_desktop(
             pause=pause,
             show_hud=show_hud,
             smooth_move=smooth_move,
+            use_physical_mouse=use_physical_mouse,
         )
     raise RuntimeError(
         f"Unsupported OS platform {sys.platform!r}: native controller supports macOS and Windows."

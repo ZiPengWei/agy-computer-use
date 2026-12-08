@@ -3,7 +3,7 @@
   <h1>Computer Use</h1>
   <p><strong>Antigravity（反重力）跨平台本机真实桌面直控插件</strong></p>
   <p>无 Web 页面 · 无浏览器沙盒隔离 · 零外部 API 依赖 · 原生支持 macOS 与 Windows</p>
-  <p>v1.2.0 | MIT License | Antigravity 2.0+ | Python &gt;= 3.10 | macOS / Windows</p>
+  <p>v1.3.0 | MIT License | Antigravity 2.0+ | Python &gt;= 3.10 | macOS / Windows</p>
   <p><strong>简体中文</strong> | <a href="README_EN.md">English</a></p>
   <p>
     <a href="#方式一发给-agent-一句话自动安装推荐">Agent 一键安装</a> |
@@ -91,18 +91,18 @@
 | 工具名 | 作用说明 |
 | :--- | :--- |
 | `desktop_permissions` | 检查当前系统权限状态（macOS 支持 `request_prompt=True` 触发系统授权弹窗） |
-| `desktop_screenshot` | 截取当前真实桌面（支持全屏或指定 `[x, y, w, h]` 区域），直接返回原生 PNG 画面与分辨率/光标/前台应用信息 |
-| `desktop_windows` | 列出当前屏幕上全部可见窗口的标题、所属应用与坐标边界 `{x, y, width, height}` |
-| `desktop_exec` | 在持久 Python 会话（`session_id`）中直接运行操控代码，跨轮保留变量，预置 `pyautogui`、`desktop`、`log()`、`display()` |
+| `desktop_screenshot` | 截取整个桌面、指定区域，或传 `app` / `window_id` **直接后台截取某个被遮挡应用窗口（~120ms）** |
+| `desktop_windows` | 列出当前屏幕上全部可见窗口的标题、所属应用、坐标边界以及前后 Z 轴层级（`z_index` / `occluded`） |
+| `desktop_exec` | 在持久 Python 会话（`session_id`）中直接运行操控代码，预置 `desktop`、`desktop.app()` / `desktop.apps()`、`pyautogui`、`log()`、`display()` |
 | `desktop_close_session` | 关闭并清理指定的持久桌面会话 |
 
 ### 关键特性
-- **实时应用控制标识（类桌面级 HUD）**：操控任意应用时，自动识别目标窗口并在其外沿绘制柔和发光高亮边框，同时在应用左上角悬浮展示 `● 正在控制 · <应用名>` 胶囊徽标与实时动作提示（支持多显示器跟随、点击穿透、不抢焦点，且闲置自动淡出）。
-- **60 FPS 平滑模拟鼠标与点击反馈**：默认采用自然微弧与缓动算法平滑滑行（告别瞬间瞬移），并叠加清晰可见的模拟 AI 指针、`AI` 标签、渐变移动拖尾与左键/双击/右键扩散波纹；悬浮层通过系统级隔离（macOS `NSWindowSharingNone` / Windows `WDA_EXCLUDEFROMCAPTURE`）完全不进入 AI 截屏画面。如需极速模式或静音界面，可通过 `desktop.set_hud(False)`、`desktop.SMOOTH_MOVE = False` 或 `duration=0` 随时调整。
-- **跨平台原生实现**：macOS 基于 `Quartz` / `AppKit` / `Pillow`（自动适配 Retina 缩放比映射逻辑坐标）；Windows 基于 Win32 `ctypes.windll.user32`（DPI 感知）+ `PIL.ImageGrab` + `SendInput` Unicode 输入。
-- **跨轮持久上下文**：同一 `session_id` 在多次工具调用之间保留 Python 全局变量与真实桌面状态，形成「截屏观察 → 执行动作 → 再次截屏核验」的完整闭环。
-- **中英文与长文本友好**：内置 `desktop.paste_text("中文内容")`（macOS 自动 `Cmd+V`，Windows 自动 `Ctrl+V`）与 Unicode 直输。
-- **物理急停保护**：默认开启 `pyautogui.FAILSAFE = True`，执行期间只要将鼠标快速移至屏幕左上角 `(0, 0)` 即可立即中断操控。
+- **零物理鼠标抢占 & 后台无干扰直控**：默认不移动用户的真实物理鼠标、不抢前台窗口焦点、也不覆盖系统剪贴板（`USE_PHYSICAL_MOUSE = False`，后台启动 `open -g` / `SW_SHOWNOACTIVATE`），您在看网页、写代码或聊微信时，AI 可在后台静默操控目标应用。
+- **窗口内限定模拟鼠标 + 精准 Z 轴层级跟随**：每个受控 App 拥有独立的窗口内 60 FPS 平滑模拟 AI 光标（严格裁剪在对应 App 窗口内部）、发光高亮边框与左上角 `● 正在控制 · <应用名>` 胶囊标识；悬浮层绑定在目标窗口正上方（macOS `NSNormalWindowLevel` + `orderWindow_relativeTo_` / Windows `SetWindowPos` 非置顶层级），当您用其他窗口盖住受控 App 时，光框、模拟鼠标与胶囊会自然被压在底层，绝不漂浮遮挡您正在看的前台应用。
+- **多 App 同时协同控制 & 后台独立截屏**：通过 `desktop.apps("App1", "App2")` 或 `desktop_screenshot(app="...")` 支持多个应用同时或协同操控，即使目标 App 被压在最底层也能 ~120ms 独立截屏并精准点击/输入，多应用并发时自动展示彩色协同徽标（`● 协同控制 [1/2] · ...`）。
+- **系统级截屏隔离与灵活开关**：悬浮层通过系统级隔离（macOS `NSWindowSharingNone` / Windows `WDA_EXCLUDEFROMCAPTURE`）完全不进入 AI 截屏画面；可通过 `desktop.set_hud(False)`、`desktop.SMOOTH_MOVE = False` 或 `desktop.USE_PHYSICAL_MOUSE = True` 按需切换。
+- **跨平台原生实现**：macOS 基于 `Quartz` / `AppKit` / `AXUIElement` / `CGEventPostToPid` / `screencapture`（自动适配 Retina 缩放）；Windows 基于 Win32 `PostMessageW` / `PrintWindow` / `ctypes.windll.user32`（DPI 感知）。
+- **物理急停保护**：默认开启 `pyautogui.FAILSAFE = True`，无论前台还是后台操控期间，只要将您的物理鼠标快速移至屏幕左上角 `(0, 0)` 即可随时立即中断。
 
 ---
 

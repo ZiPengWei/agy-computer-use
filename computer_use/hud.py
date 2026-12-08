@@ -138,6 +138,9 @@ class HudClient:
         app: str | None = None,
         action: str | None = None,
         bounds: dict[str, int] | None = None,
+        window_id: int | None = None,
+        pid: int | None = None,
+        track_id: str | None = None,
     ) -> None:
         ev: dict[str, Any] = {
             "type": "cursor",
@@ -151,6 +154,12 @@ class HudClient:
             ev["action"] = action
         if bounds:
             ev["bounds"] = bounds
+        if window_id:
+            ev["window_id"] = int(window_id)
+        if pid:
+            ev["pid"] = int(pid)
+        if track_id:
+            ev["track_id"] = track_id
         self.send(ev)
 
     def click(
@@ -163,6 +172,9 @@ class HudClient:
         app: str | None = None,
         action: str | None = None,
         bounds: dict[str, int] | None = None,
+        window_id: int | None = None,
+        pid: int | None = None,
+        track_id: str | None = None,
     ) -> None:
         ev: dict[str, Any] = {
             "type": "click",
@@ -177,6 +189,12 @@ class HudClient:
             ev["action"] = action
         if bounds:
             ev["bounds"] = bounds
+        if window_id:
+            ev["window_id"] = int(window_id)
+        if pid:
+            ev["pid"] = int(pid)
+        if track_id:
+            ev["track_id"] = track_id
         self.send(ev)
 
     def focus_app(
@@ -185,12 +203,21 @@ class HudClient:
         *,
         action: str | None = None,
         bounds: dict[str, int] | None = None,
+        window_id: int | None = None,
+        pid: int | None = None,
+        track_id: str | None = None,
     ) -> None:
         ev: dict[str, Any] = {"type": "focus_app", "app": app}
         if action:
             ev["action"] = action
         if bounds:
             ev["bounds"] = bounds
+        if window_id:
+            ev["window_id"] = int(window_id)
+        if pid:
+            ev["pid"] = int(pid)
+        if track_id:
+            ev["track_id"] = track_id
         self.send(ev)
 
     def action(
@@ -199,18 +226,37 @@ class HudClient:
         *,
         app: str | None = None,
         bounds: dict[str, int] | None = None,
+        window_id: int | None = None,
+        pid: int | None = None,
+        track_id: str | None = None,
     ) -> None:
         ev: dict[str, Any] = {"type": "action", "action": action}
         if app:
             ev["app"] = app
         if bounds:
             ev["bounds"] = bounds
+        if window_id:
+            ev["window_id"] = int(window_id)
+        if pid:
+            ev["pid"] = int(pid)
+        if track_id:
+            ev["track_id"] = track_id
         self.send(ev)
 
-    def clear(self) -> None:
+    def clear(
+        self,
+        *,
+        app: str | None = None,
+        window_id: int | None = None,
+    ) -> None:
         if _read_hud_state() is None:
             return
-        self.send({"type": "clear"}, auto_start=False)
+        ev: dict[str, Any] = {"type": "clear"}
+        if app:
+            ev["app"] = app
+        if window_id:
+            ev["window_id"] = int(window_id)
+        self.send(ev, auto_start=False)
 
     def shutdown(self) -> bool:
         return stop_hud_daemon(host=self.host, port=self.port)
