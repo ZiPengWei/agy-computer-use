@@ -121,22 +121,33 @@ jobs:
           TAG_NAME: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
         run: |
           cat > release_notes.md <<'EOF'
-          ## Computer Use v2.1.0 — 纯 Rust 零依赖原生引擎 + 画板/白板绘图增强套件
+          ## 简体中文 (__TAG__)
 
-          ### 新增能力（v2.1.0 画板与设计师场景增强）
-          - **空白画布逻辑坐标网格标尺（`annotate_grid` / `grid_step`）**：`desktop_screenshot`、`desktop_batch`、`desktop_exec` 与 CLI 新增可选半透明坐标网格标尺叠加（自动适配 Retina 2x / 高 DPI 逻辑坐标，在白底与深色画布均清晰可读），让模型在无文字画板上也能一眼锁定精确落笔点。
-          - **11 号专用 MCP 工具 `desktop_draw`（多点连续笔触 & 几何图形 & 矢量框选）**：支持一笔连续滑过任意折线/自由手绘路径、Catmull-Rom 平滑曲线（`smooth_curve=true`）、精确无弧度直线/矩形/圆角矩形/正圆/椭圆/箭头，以及适配 Figma/PS/画图工具的 `drag_box` 框选拖拽与可选 `physical_mouse=true`（画完自动归位用户物理光标）。
-          - **全平台修饰键伴随拖拽与滚轮缩放**：支持 `Shift+拖拽`（正圆/正方形/水平垂直线）、`Alt/Option+拖拽`（中心绘制/复制）、`Space+拖拽`（抓手平移画布）、`Cmd/Ctrl+滚轮`（缩放画布）及 `key_down` / `key_up`，并通过异常安全保护保证修饰键永不卡键。
-
-          ### 纯 Rust 零依赖架构特性
-          - **彻底告别 Python 环境**：单原生二进制覆盖 `darwin-arm64`、`darwin-x64` 与 `win32-x64`（静态链接 CRT，无需 Python / Rust / VC++ 运行库）。
-          - **零截图极速定位 & 零抢占后台协同**：保留原生控件树（macOS `AXUIElement` / Windows `EnumChildWindows`）、系统原生离线中英文 OCR（Apple `Vision.framework` / WinRT `OcrEngine`）、Z 轴跟随 60 FPS 多应用 HUD 与内嵌持久化 Rhai 脚本沙箱。
+          ### 核心特性
+          - **100% 纯 Rust 零依赖原生引擎**：单原生二进制覆盖 `darwin-arm64`（Apple Silicon）、`darwin-x64`（Intel Mac）与 `win32-x64`（静态链接 CRT），终端用户无需安装 Python、Rust 或 VC++ 运行库，解压双击即用。
+          - **免截图极速定位 & 零抢占后台协同**：内置原生控件树检查（macOS `AXUIElement` / Windows `EnumChildWindows`）、系统原生离线中英文 OCR（Apple `Vision.framework` / WinRT `OcrEngine`）、Z 轴跟随 60 FPS 多应用 HUD 与内嵌持久化 Rhai 脚本沙箱。
+          - **画板与白板绘图增强套件**：支持空白画布逻辑坐标网格标尺（`annotate_grid` / `grid_step`）、`desktop_draw` 多点连续折线/Catmull-Rom 平滑曲线/几何图形/矢量框选拖拽，以及 `Shift` / `Alt` / `Space` / `Cmd` 修饰键伴随拖拽与滚轮缩放。
 
           ### 快速安装
-          - **一键包（推荐）**：下载下方 `computer-use-plugin.zip` 解压后：
-            - macOS：双击 `install-macos.command` 或运行 `./install.sh`
-            - Windows：双击 `install-windows.bat` 或运行 `.\install.ps1`
+          - 下载下方 `computer-use-plugin.zip` 解压后：
+            - **macOS**：双击 `install-macos.command` 或运行 `sh ./install.sh`
+            - **Windows**：双击 `install-windows.bat` 或运行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`
+
+          ---
+
+          ## English (__TAG__)
+
+          ### Key Highlights
+          - **100% Pure-Rust Zero-Dependency Native Engine**: Single self-contained binary for `darwin-arm64` (Apple Silicon), `darwin-x64` (Intel Mac), and `win32-x64` (statically linked CRT) — zero Python, zero Rust, and zero VC++ Redistributable required.
+          - **Zero-Screenshot Grounding & Non-Intrusive Background Control**: Native accessibility UI trees (macOS `AXUIElement` / Windows `EnumChildWindows`), OS offline Chinese/English OCR (Apple `Vision.framework` / WinRT `OcrEngine`), Z-ordered 60 FPS multi-app HUD, and embedded persistent Rhai scripting.
+          - **Canvas & Whiteboard Drawing Suite**: Logical-coordinate ruler grid overlay (`annotate_grid` / `grid_step`), `desktop_draw` zero-bow polylines / Catmull-Rom smooth curves / geometric shapes / `drag_box`, and modifier-held drags & wheel zoom (`Shift`, `Alt`, `Space`, `Cmd`/`Ctrl`).
+
+          ### Quick Install
+          - Download and extract `computer-use-plugin.zip` below:
+            - **macOS**: Double-click `install-macos.command` or run `sh ./install.sh`
+            - **Windows**: Double-click `install-windows.bat` or run `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`
           EOF
+          sed -i "s/__TAG__/${TAG_NAME}/g" release_notes.md
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" \
               dist/computer-use-plugin.zip \
@@ -151,6 +162,6 @@ jobs:
               artifacts/computer-use-darwin-arm64 \
               artifacts/computer-use-darwin-x64 \
               artifacts/computer-use-win32-x64.exe \
-              --title "Computer Use $TAG_NAME (Pure Rust Zero-Dependency)" \
+              --title "${TAG_NAME} - 纯 Rust 零依赖原生版 / Pure-Rust Zero-Dependency Release" \
               --notes-file release_notes.md
           fi
