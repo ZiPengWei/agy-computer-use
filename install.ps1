@@ -113,5 +113,5 @@ foreach ($legacy in @($OldPluginDir, $OldSkillDir)) {
     }
 }
 
-Write-Host "Installed Antigravity plugin (Pure Rust v2.2.1, zero Python required) to: $TargetDir"
+Write-Host "Installed Antigravity plugin (Pure Rust v2.3.0, zero Python required) to: $TargetDir"
 Write-Host "Native binary: $TargetBin"

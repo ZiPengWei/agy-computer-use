@@ -3,7 +3,7 @@
   <h1>Computer Use</h1>
   <p><strong>Cross-Platform Pure-Rust Zero-Dependency Desktop Control Plugin for Antigravity</strong></p>
   <p>No Python · No Rust Required · No Browser Sandbox · Zero External API Keys · Native macOS &amp; Windows</p>
-  <p>v2.2.1 | Pure Rust Native Binary | MIT License | Antigravity 2.0+ | macOS (arm64/x64) &amp; Windows (x64)</p>
+  <p>v2.3.0 | Pure Rust Native Binary | MIT License | Antigravity 2.0+ | macOS (arm64/x64) &amp; Windows (x64)</p>
   <p><a href="README.md">简体中文</a> | <strong>English</strong></p>
   <p>
     <a href="#option-1-one-prompt-agent-auto-install-recommended">Agent Auto-Install</a> |
@@ -87,7 +87,7 @@ No client restart is needed. **Computer Use** appears immediately in the Antigra
 
 ## Built-in MCP Tools & Capabilities
 
-When enabled, the plugin exposes the `computer-use` skill and the Pure-Rust Stdio MCP server `computer-use` (**11 tools**):
+When enabled, the plugin exposes the `computer-use` skill and the Pure-Rust Stdio MCP server `computer-use` (**13 tools** + **Built-In Visual Control Panel**):
 
 | Tool | Description |
 | :--- | :--- |
@@ -102,8 +102,11 @@ When enabled, the plugin exposes the `computer-use` skill and the Pure-Rust Stdi
 | `desktop_batch` | Execute a multi-step declarative JSON sequence of desktop, canvas drawing, & multi-app actions in one round-trip |
 | `desktop_exec` | Run embedded **Rhai** scripts in a persistent `session_id` with `app()`, `click_text()`, `draw_path()`, `screenshot_grid()`, `log()`, `display()` — zero Python required |
 | `desktop_close_session` | Clear and close a persistent desktop session and its HUD overlays |
+| `desktop_dashboard` | **Built-in Visual Control Panel** (also accessible from Antigravity's left sidebar & right `+` menu): inspect version/permissions/HUD status and click **Check Updates / Upgrade Now** |
+| `desktop_update` | Query the latest GitHub Release (`action="check"`) or perform a zero-dependency in-place hot self-upgrade (`action="upgrade"`) |
 
 ### Key Highlights
+- **Built-In Visual Dashboard & One-Click Hot Self-Upgrade**: Powered by Antigravity MCP Apps (`ui://computer-use/dashboard.html`), open the **Computer Use** panel directly from the sidebar, right `+` menu, or chat to view permissions/HUD status and click **Check Updates / Upgrade Now** for atomic download, verification, hot swap, and live MCP server reload (also available via `computer-use cli update`).
 - **100% Pure Rust, Zero Runtime Dependencies**: One native binary powers the MCP server, 60 FPS native HUD overlay daemon, and CLI — millisecond startup, minimal footprint, zero Python or `.venv` setup errors.
 - **Zero-Screenshot Semantic Grounding (5–15× Faster, 80%–95% Fewer Tokens)**: Direct native accessibility tree scanning (macOS `AXUIElement` / Windows `EnumChildWindows`), zero-dependency OS offline Chinese/English OCR (macOS Apple `Vision.framework` ~51ms warm; Windows 10/11 native WinRT `OcrEngine`), pure-Rust coarse-to-fine ZNCC icon template matching, frame-diff dedup, and built-in bitmap Set-of-Marks `[1][2]` overlays.
 - **Designer Canvas & Whiteboard Suite**: Overlay Retina/DPI-aware logical coordinate grids (`annotate_grid=true`) on blank artboards, draw multi-point strokes, Catmull-Rom smooth curves, geometric shapes, arrows, and modifier-held drags/zooms (`Shift+drag`, `Alt+drag`, `Space+drag` pan, `Cmd/Ctrl+scroll` zoom) with guaranteed modifier release.
@@ -126,7 +129,7 @@ Once enabled, ask Antigravity from any workspace or new conversation:
 
 ## Updating & Uninstalling
 
-- **Update**: Re-run the Agent installation prompt above or run `install.sh` / `install.ps1` from the latest `computer-use-plugin.zip` (legacy Python `.venv` files are automatically removed).
+- **Update (In-Plugin One-Click Upgrade)**: Open the **Computer Use** dashboard from the Antigravity sidebar or `+` side pane menu and click **Upgrade Now**, ask your Agent to update `computer-use`, or run `run-cli.sh update` / `run-cli.cmd update`.
 - **Uninstall (Recommended)**: Disable or uninstall **Computer Use** directly from the Antigravity **Customizations** panel.
 - **CLI Cleanup**:
   - macOS: `sh ./uninstall.sh --force-files`

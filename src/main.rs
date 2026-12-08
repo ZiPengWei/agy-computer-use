@@ -6,6 +6,7 @@ mod hud_client;
 mod mcp;
 mod script_engine;
 mod types;
+mod updater;
 mod vision_tools;
 
 #[cfg(target_os = "macos")]
@@ -54,17 +55,18 @@ fn main() {
         }
         "cli" => cli::run_cli(&args[2..]),
         "-V" | "--version" => {
-            println!("computer-use 2.2.1");
+            println!("computer-use {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         "-h" | "--help" => {
             println!(
-                "computer-use 2.2.1 (Pure-Rust Native Desktop Automation & Canvas Engine)\n\n\
+                "computer-use {} (Pure-Rust Native Desktop Automation & Canvas Engine)\n\n\
                  Usage:\n  \
                    computer-use [mcp]                         Start JSON-RPC 2.0 Stdio MCP server (default)\n  \
                    computer-use hud [--host H] [--port P]     Start native Z-ordered multi-app HUD daemon\n  \
-                   computer-use cli <subcommand> [...]        Run CLI commands (permissions, windows, inspect, find-text, click-text, screenshot, stop-hud, verify)\n  \
-                   computer-use --version                     Print version"
+                   computer-use cli <subcommand> [...]        Run CLI commands (permissions, windows, inspect, find-text, click-text, screenshot, stop-hud, check-update, update, verify)\n  \
+                   computer-use --version                     Print version",
+                env!("CARGO_PKG_VERSION")
             );
             Ok(())
         }

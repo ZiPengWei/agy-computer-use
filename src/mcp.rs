@@ -1,5 +1,8 @@
+use std::fs;
 use std::io::{self, BufRead, Write};
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
@@ -8,11 +11,52 @@ use image::RgbaImage;
 use serde_json::{json, Value};
 
 use crate::controller::DesktopController;
+use crate::hud_client::{read_hud_pid, stop_hud_daemon};
 use crate::script_engine::{execute_batch, SessionManager};
 use crate::types::{current_platform_name, Bounds};
+use crate::updater;
 use crate::vision_tools::{
     draw_coordinate_grid, draw_set_of_marks, encode_png_bytes, generate_shape_strokes,
 };
+
+pub const DASHBOARD_URI: &str = "ui://computer-use/dashboard.html";
+pub const DASHBOARD_MIME: &str = "text/html;profile=mcp-app";
+pub const DASHBOARD_HTML: &str = include_str!("dashboard.html");
+
+fn load_dashboard_html() -> String {
+    if let Ok(path) = std::env::var("COMPUTER_USE_DASHBOARD_HTML") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            if let Ok(txt) = fs::read_to_string(trimmed) {
+                if !txt.trim().is_empty() {
+                    return txt;
+                }
+            }
+        }
+    }
+    DASHBOARD_HTML.to_string()
+}
+
+struct ToolOutput {
+    content: Vec<Value>,
+    structured_content: Option<Value>,
+}
+
+impl ToolOutput {
+    fn from_content(content: Vec<Value>) -> Self {
+        Self {
+            content,
+            structured_content: None,
+        }
+    }
+
+    fn with_structured(content: Vec<Value>, structured: Value) -> Self {
+        Self {
+            content,
+            structured_content: Some(structured),
+        }
+    }
+}
 
 fn downscale_if_needed(img: RgbaImage, max_width: u32) -> RgbaImage {
     if max_width == 0 || img.width() <= max_width {
@@ -232,6 +276,97 @@ fn tool_definitions() -> Value {
                     "session_id": { "type": "string", "description": "Session identifier to close (default 'default')." }
                 }
             }
+        },
+        {
+            "name": "desktop_dashboard",
+            "title": "Computer Use",
+            "description": "Open the interactive Computer Use control panel UI (check GitHub Releases for updates, one-click hot self-upgrade, OS permissions status, and Z-order HUD daemon controls).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "check_remote": { "type": "boolean", "description": "Check GitHub Releases for the latest version on open (default true)." }
+                }
+            },
+            "_meta": {
+                "ui": {
+                    "resourceUri": DASHBOARD_URI,
+                    "visibility": ["model", "app"]
+                },
+                "com.google.antigravity/ui": {
+                    "entrypoints": [
+                        { "type": "aux_pane", "title": "Computer Use" },
+                        { "type": "global", "title": "Computer Use" }
+                    ]
+                }
+            }
+        },
+        {
+            "name": "desktop_update",
+            "title": "Check / Upgrade Computer Use",
+            "description": "Check for the latest Computer Use plugin release on GitHub or perform an in-place zero-dependency hot upgrade (action='check' or 'upgrade').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["check", "upgrade"],
+                        "description": "Use 'check' (default) to query latest release info, or 'upgrade' to download and hot-install the latest version."
+                    },
+                    "force": { "type": "boolean", "description": "Re-install even when already on the latest version (default false)." }
+                }
+            },
+            "_meta": {
+                "ui": {
+                    "visibility": ["model", "app"]
+                }
+            }
+        },
+        {
+            "name": "app_status",
+            "description": "Internal dashboard status refresh tool.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "check_remote": { "type": "boolean", "description": "Also query GitHub Releases (default false)." }
+                }
+            },
+            "_meta": {
+                "ui": {
+                    "visibility": ["app"]
+                }
+            }
+        },
+        {
+            "name": "app_hud_control",
+            "description": "Internal dashboard HUD & permission control tool.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["stop", "request_permissions"],
+                        "description": "Action to perform from the dashboard UI."
+                    }
+                }
+            },
+            "_meta": {
+                "ui": {
+                    "visibility": ["app"]
+                }
+            }
+        },
+        {
+            "name": "app_reload_server",
+            "description": "Internal dashboard hot-reload trigger after in-place upgrade.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            },
+            "_meta": {
+                "ui": {
+                    "visibility": ["app"]
+                }
+            }
         }
     ])
 }
@@ -251,7 +386,151 @@ impl McpState {
         }
     }
 
-    fn call_tool(&self, name: &str, args: &Value) -> Result<Vec<Value>, String> {
+    fn build_dashboard_snapshot(&self, check_remote: bool, request_perms: bool) -> Value {
+        let perms = self.read_ctrl.permissions(request_perms);
+        let (sw, sh) = self.read_ctrl.screen_size();
+        let hud_pid = read_hud_pid();
+        let (update_val, update_err) = if check_remote {
+            match updater::check_latest_release() {
+                Ok(info) => (serde_json::to_value(info).ok(), Value::Null),
+                Err(e) => (None, Value::String(e)),
+            }
+        } else {
+            (None, Value::Null)
+        };
+        json!({
+            "current_version": updater::CURRENT_VERSION,
+            "platform": updater::current_arch_platform(),
+            "plugin_dir": updater::resolve_install_dir().to_string_lossy(),
+            "permissions": perms,
+            "hud_running": hud_pid > 0,
+            "hud_pid": hud_pid,
+            "screen_size": { "width": sw, "height": sh },
+            "update": update_val,
+            "update_error": update_err
+        })
+    }
+
+    fn call_tool(&self, name: &str, args: &Value) -> Result<ToolOutput, String> {
+        match name {
+            "desktop_dashboard" => {
+                let check_remote = args
+                    .get("check_remote")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let snap = self.build_dashboard_snapshot(check_remote, false);
+                let summary = if let Some(u) = snap.get("update").filter(|v| v.is_object()) {
+                    let latest = u.get("latest_version").and_then(Value::as_str).unwrap_or("");
+                    let avail = u.get("update_available").and_then(Value::as_bool).unwrap_or(false);
+                    if avail {
+                        format!(
+                            "Computer Use v{} ({}) — Update available: v{}",
+                            updater::CURRENT_VERSION,
+                            updater::current_arch_platform(),
+                            latest
+                        )
+                    } else {
+                        format!(
+                            "Computer Use v{} ({}) — Up to date (latest v{})",
+                            updater::CURRENT_VERSION,
+                            updater::current_arch_platform(),
+                            latest
+                        )
+                    }
+                } else {
+                    format!(
+                        "Computer Use v{} ({}) dashboard opened",
+                        updater::CURRENT_VERSION,
+                        updater::current_arch_platform()
+                    )
+                };
+                return Ok(ToolOutput::with_structured(
+                    vec![text_content_block(summary)],
+                    snap,
+                ));
+            }
+            "desktop_update" => {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("check");
+                let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+                if action.eq_ignore_ascii_case("upgrade") || action.eq_ignore_ascii_case("update") {
+                    let res = updater::perform_self_update(force)?;
+                    let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
+                    let text = serde_json::to_string_pretty(&res).unwrap_or_default();
+                    return Ok(ToolOutput::with_structured(
+                        vec![text_content_block(text)],
+                        val,
+                    ));
+                } else {
+                    let info = updater::check_latest_release()?;
+                    let val = serde_json::to_value(&info).unwrap_or_else(|_| json!({}));
+                    let text = serde_json::to_string_pretty(&info).unwrap_or_default();
+                    return Ok(ToolOutput::with_structured(
+                        vec![text_content_block(text)],
+                        val,
+                    ));
+                }
+            }
+            "app_status" => {
+                let check_remote = args
+                    .get("check_remote")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let snap = self.build_dashboard_snapshot(check_remote, false);
+                return Ok(ToolOutput::with_structured(
+                    vec![text_content_block(
+                        serde_json::to_string_pretty(&snap).unwrap_or_default(),
+                    )],
+                    snap,
+                ));
+            }
+            "app_hud_control" => {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("stop");
+                let req_perms = match action {
+                    "stop" => {
+                        let _ = stop_hud_daemon();
+                        false
+                    }
+                    "request_permissions" => true,
+                    other => return Err(format!("Unknown app_hud_control action: {other}")),
+                };
+                let snap = self.build_dashboard_snapshot(false, req_perms);
+                return Ok(ToolOutput::with_structured(
+                    vec![text_content_block(
+                        serde_json::to_string_pretty(&snap).unwrap_or_default(),
+                    )],
+                    snap,
+                ));
+            }
+            "app_reload_server" => {
+                let payload = json!({
+                    "reloading": true,
+                    "message": "Reloading computer-use MCP server..."
+                });
+                thread::spawn(|| {
+                    thread::sleep(Duration::from_millis(220));
+                    let _ = updater::trigger_host_mcp_reload();
+                    thread::sleep(Duration::from_millis(80));
+                    std::process::exit(0);
+                });
+                return Ok(ToolOutput::with_structured(
+                    vec![text_content_block(payload.to_string())],
+                    payload,
+                ));
+            }
+            _ => {}
+        }
+
+        let content = self.call_legacy_tool(name, args)?;
+        Ok(ToolOutput::from_content(content))
+    }
+
+    fn call_legacy_tool(&self, name: &str, args: &Value) -> Result<Vec<Value>, String> {
         match name {
             "desktop_permissions" => {
                 let req = args.get("request").and_then(Value::as_bool).unwrap_or(false);
@@ -649,6 +928,7 @@ impl McpState {
 }
 
 pub fn run_mcp_server() -> Result<(), String> {
+    updater::cleanup_old_binaries();
     let state = McpState::new();
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -699,11 +979,12 @@ pub fn run_mcp_server() -> Result<(), String> {
                     "result": {
                         "protocolVersion": client_ver,
                         "capabilities": {
-                            "tools": {}
+                            "tools": {},
+                            "resources": {}
                         },
                         "serverInfo": {
                             "name": "computer-use",
-                            "version": "2.2.1"
+                            "version": env!("CARGO_PKG_VERSION")
                         }
                     }
                 })
@@ -720,6 +1001,57 @@ pub fn run_mcp_server() -> Result<(), String> {
                     "tools": tool_definitions()
                 }
             }),
+            "resources/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "result": {
+                    "resources": [
+                        {
+                            "uri": DASHBOARD_URI,
+                            "name": "Computer Use 控制台",
+                            "description": "Computer Use 版本检查、一键热升级、系统权限与 HUD 状态控制台",
+                            "mimeType": DASHBOARD_MIME,
+                            "_meta": {
+                                "ui": {
+                                    "prefersBorder": false
+                                }
+                            }
+                        }
+                    ]
+                }
+            }),
+            "resources/read" => {
+                let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+                if uri == DASHBOARD_URI {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id_val,
+                        "result": {
+                            "contents": [
+                                {
+                                    "uri": DASHBOARD_URI,
+                                    "mimeType": DASHBOARD_MIME,
+                                    "text": load_dashboard_html(),
+                                    "_meta": {
+                                        "ui": {
+                                            "prefersBorder": false
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id_val,
+                        "error": {
+                            "code": -32002,
+                            "message": format!("Resource not found: {uri}")
+                        }
+                    })
+                }
+            }
             "tools/call" => {
                 let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let tool_args = params
@@ -727,14 +1059,20 @@ pub fn run_mcp_server() -> Result<(), String> {
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 match state.call_tool(tool_name, &tool_args) {
-                    Ok(content) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id_val,
-                        "result": {
-                            "content": content,
+                    Ok(tool_out) => {
+                        let mut res_obj = json!({
+                            "content": tool_out.content,
                             "isError": false
+                        });
+                        if let Some(sc) = tool_out.structured_content {
+                            res_obj["structuredContent"] = sc;
                         }
-                    }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id_val,
+                            "result": res_obj
+                        })
+                    }
                     Err(err_msg) => json!({
                         "jsonrpc": "2.0",
                         "id": id_val,

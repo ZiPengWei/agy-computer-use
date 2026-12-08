@@ -19,7 +19,7 @@ description: >-
    - 仅当控件树为空、需查看图片/图表/视觉排版或复杂自定义画布时，才调用 `desktop_screenshot(app="目标应用", annotate_som=true, skip_if_unchanged=true)`（自动叠加 `[1][2]` 编号并跳过未变化帧）。
    - **设计师画板 / 白板绘图 / 截图圈注**：面对无文字空白画布时，先调用 `desktop_screenshot(app="画板应用", annotate_grid=true, grid_step=100)` 叠加**逻辑坐标标尺网格**，再直接将网格读数传入 **`desktop_draw`** 绘制折线、平滑曲线（`smooth_curve=true`）、直线、矩形、圆角矩形、正圆/椭圆、箭头或带修饰键的框选拖拽（`shape="drag_box"`, `modifiers=["shift"]`）；全程仅驱动受控窗口内的 60 FPS 模拟 AI 光标与后台事件投递，严禁接管或移动用户真实物理鼠标，调用 `desktop_draw` 时请传入 `app="目标画板应用"`（或确保坐标落在目标应用窗口内）。
 
-## 优先调用方式：插件内置 MCP 工具（`computer-use`，11 个工具）
+## 优先调用方式：插件内置 MCP 工具（`computer-use`，13 个用户工具 + 内置可视化控制台）
 
 当当前对话已加载 `computer-use` MCP 服务时，**优先直接调用其跨平台工具**：
 
@@ -49,6 +49,10 @@ description: >-
     - **默认零物理鼠标抢占 + Z 轴跟随 HUD**：操控期间**完全不动用户物理鼠标**，仅在受控 App 窗口范围内驱动 60 FPS 模拟 AI 光标并经后台事件/无障碍投递（macOS `AXUIElement` + `CGEventPostToPid`；Windows `PostMessageW`）；每个受控 App 悬浮层绑定在该窗口 Z 轴正上方（`NSNormalWindowLevel` + `orderWindow:relativeTo:` / Win32 `SetWindowPos`），并自动从截屏中隐藏（`NSWindowSharingNone` / `WDA_EXCLUDEFROMCAPTURE`）。
 11. **`desktop_close_session(session_id="default")`**  
     任务结束后清理持久会话变量并收起悬浮控制层。
+12. **`desktop_dashboard(check_remote=true)`**（可视化控制台 MCP App，亦可在侧边栏 / 右侧面板 `+` 菜单直接点击 **Computer Use** 打开）  
+    打开内置商务简约风格控制台面板，展示当前版本、系统权限状态、HUD 运行状态及 GitHub Release 说明，提供 **「检查更新」**、**「一键升级」**、**「重新安装」**、**「热重载服务」** 与 **「收起 HUD」** 交互按钮。
+13. **`desktop_update(action="check", force=false)`**  
+    查询最新 GitHub Release 版本（`action="check"`）或执行纯 Rust 零依赖一键热升级（`action="upgrade"`，自动下载、校验签名、原子替换二进制与技能文件并热重启旧进程）。
 
 ---
 
@@ -64,6 +68,8 @@ description: >-
   "$CLI" inspect --app Calculator
   "$CLI" click-text --app Calculator --query "8"
   "$CLI" stop-hud
+  "$CLI" check-update
+  "$CLI" update
   ```
 - **Windows**：
   ```powershell
@@ -72,6 +78,8 @@ description: >-
   & $Cli windows
   & $Cli inspect --app Calculator
   & $Cli stop-hud
+  & $Cli check-update
+  & $Cli update
   ```
 
 ---

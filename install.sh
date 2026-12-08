@@ -113,5 +113,5 @@ for legacy in "$OLD_PLUGIN_DIR" "$OLD_SKILL_DIR" "$OLD_SKILL_DIR_2"; do
   fi
 done
 
-printf '%s\n' "Installed Antigravity plugin (Pure Rust v2.2.1, zero Python required) to: $TARGET_DIR"
+printf '%s\n' "Installed Antigravity plugin (Pure Rust v2.3.0, zero Python required) to: $TARGET_DIR"
 printf '%s\n' "Native binary: $TARGET_BIN"

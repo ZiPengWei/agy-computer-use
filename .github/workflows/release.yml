@@ -127,6 +127,7 @@ jobs:
           - **100% 纯 Rust 零依赖原生引擎**：单原生二进制覆盖 `darwin-arm64`（Apple Silicon）、`darwin-x64`（Intel Mac）与 `win32-x64`（静态链接 CRT），终端用户无需安装 Python、Rust 或 VC++ 运行库，解压双击即用。
           - **免截图极速定位 & 零抢占后台协同**：内置原生控件树检查（macOS `AXUIElement` / Windows `EnumChildWindows`）、系统原生离线中英文 OCR（Apple `Vision.framework` / WinRT `OcrEngine`）、Z 轴跟随 60 FPS 多应用 HUD 与内嵌持久化 Rhai 脚本沙箱。
           - **画板与白板绘图增强套件**：支持空白画布逻辑坐标网格标尺（`annotate_grid` / `grid_step`）、`desktop_draw` 多点连续折线/Catmull-Rom 平滑曲线/几何图形/矢量框选拖拽，以及 `Shift` / `Alt` / `Space` / `Cmd` 修饰键伴随拖拽与滚轮缩放。
+          - **插件内置可视化控制台与一键热升级**：提供 Antigravity 侧边栏 / 右侧面板 `+` 入口（`ui://computer-use/dashboard.html`），支持可视化检查更新、一键原子热升级、权限检查与 HUD 启停控制。
 
           ### 快速安装
           - 下载下方 `computer-use-plugin.zip` 解压后：
@@ -141,6 +142,7 @@ jobs:
           - **100% Pure-Rust Zero-Dependency Native Engine**: Single self-contained binary for `darwin-arm64` (Apple Silicon), `darwin-x64` (Intel Mac), and `win32-x64` (statically linked CRT) — zero Python, zero Rust, and zero VC++ Redistributable required.
           - **Zero-Screenshot Grounding & Non-Intrusive Background Control**: Native accessibility UI trees (macOS `AXUIElement` / Windows `EnumChildWindows`), OS offline Chinese/English OCR (Apple `Vision.framework` / WinRT `OcrEngine`), Z-ordered 60 FPS multi-app HUD, and embedded persistent Rhai scripting.
           - **Canvas & Whiteboard Drawing Suite**: Logical-coordinate ruler grid overlay (`annotate_grid` / `grid_step`), `desktop_draw` zero-bow polylines / Catmull-Rom smooth curves / geometric shapes / `drag_box`, and modifier-held drags & wheel zoom (`Shift`, `Alt`, `Space`, `Cmd`/`Ctrl`).
+          - **Built-In Visual Dashboard & One-Click Hot Self-Upgrade**: Native Antigravity MCP App control panel (`ui://computer-use/dashboard.html`) accessible from the sidebar & side-pane `+` menu with one-click update checks, atomic hot self-upgrade, OS permissions status, and HUD controls.
 
           ### Quick Install
           - Download and extract `computer-use-plugin.zip` below:

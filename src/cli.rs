@@ -7,8 +7,10 @@ use serde_json::json;
 
 use crate::controller::DesktopController;
 use crate::hud_client::{hud_log_path, read_hud_pid, stop_hud_daemon};
+use crate::mcp::DASHBOARD_HTML;
 use crate::script_engine::{execute_batch, SessionManager};
 use crate::types::current_platform_name;
+use crate::updater;
 use crate::vision_tools::{
     catmull_rom_subdivide, compute_frame_diff, draw_coordinate_grid, draw_set_of_marks,
     find_icon_template, generate_shape_strokes,
@@ -25,9 +27,10 @@ fn has_flag(args: &[String], flag: &str) -> bool {
 }
 
 pub fn run_cli(args: &[String]) -> Result<(), String> {
+    updater::cleanup_old_binaries();
     if args.is_empty() || has_flag(args, "-h") || has_flag(args, "--help") {
         println!(
-            "computer-use cli v2.2.1\n\nSubcommands:\n  \
+            "computer-use cli v{}\n\nSubcommands:\n  \
              permissions [--request]\n  \
              windows [--all]\n  \
              inspect --app <NAME> [--max N] [--static] [--ocr]\n  \
@@ -35,7 +38,10 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
              click-text --app <NAME> --query <Q> [--button left|right] [--clicks N] [--occurrence I] [--no-hud]\n  \
              screenshot [--app <NAME>] [--window-id ID] [--out <PATH>] [--som] [--grid] [--grid-step N]\n  \
              stop-hud\n  \
-             verify"
+             check-update\n  \
+             update [--force]\n  \
+             verify",
+            env!("CARGO_PKG_VERSION")
         );
         return Ok(());
     }
@@ -52,7 +58,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             let front = ctrl.active_app();
             let out = json!({
                 "platform": current_platform_name(),
-                "version": "2.2.1",
+                "version": env!("CARGO_PKG_VERSION"),
                 "permissions": perms,
                 "screen_size": { "width": sw, "height": sh },
                 "active_app": front
@@ -164,13 +170,30 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             println!("{}", json!({ "stopped": stopped }));
             Ok(())
         }
+        "check-update" => {
+            let info = updater::check_latest_release()?;
+            println!("{}", serde_json::to_string_pretty(&info).unwrap_or_default());
+            Ok(())
+        }
+        "update" | "upgrade" => {
+            let force = has_flag(rest, "--force");
+            let res = updater::perform_self_update(force)?;
+            if res.updated {
+                let _ = updater::trigger_host_mcp_reload();
+            }
+            println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+            Ok(())
+        }
         "verify" => run_live_verify(),
         other => Err(format!("Unknown cli subcommand: {other}")),
     }
 }
 
 fn run_live_verify() -> Result<(), String> {
-    println!("=== computer-use v2.2.1 Pure-Rust Live Desktop Verification ===");
+    println!(
+        "=== computer-use v{} Pure-Rust Live Desktop Verification ===",
+        env!("CARGO_PKG_VERSION")
+    );
     let _ = stop_hud_daemon();
     let log_file = hud_log_path();
     if log_file.exists() {
@@ -424,7 +447,27 @@ fn run_live_verify() -> Result<(), String> {
     }
     println!("[PASS] Declarative desktop_batch verified ({} steps)", b_out.logs.len());
 
-    // 9. Final zero-focus-theft check & cleanup
+    // 9. Built-in MCP App dashboard HTML & semver updater checks
+    if DASHBOARD_HTML.len() < 10_000
+        || DASHBOARD_HTML.len() > 2_000_000
+        || !DASHBOARD_HTML.contains("ui/initialize")
+        || DASHBOARD_HTML.to_ascii_lowercase().matches("</script>").count() != 1
+    {
+        return Err("Embedded MCP App dashboard HTML integrity check failed".into());
+    }
+    if !updater::is_newer_version("2.2.1", "2.3.0")
+        || updater::is_newer_version("2.3.0", "2.3.0")
+        || !updater::is_newer_version("2.3.0", "2.10.0")
+        || updater::is_newer_version("2.10.0", "2.3.0")
+    {
+        return Err("Semver comparison logic check failed".into());
+    }
+    println!(
+        "[PASS] Built-in MCP App dashboard ({} bytes) & self-updater semver checks verified",
+        DASHBOARD_HTML.len()
+    );
+
+    // 10. Final zero-focus-theft check & cleanup
     let front_end = ctrl.active_app();
     if front_before.pid > 0 && front_end.pid != front_before.pid {
         return Err(format!(

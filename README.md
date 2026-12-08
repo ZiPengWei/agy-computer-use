@@ -3,7 +3,7 @@
   <h1>Computer Use</h1>
   <p><strong>Antigravity（反重力）跨平台纯 Rust 零依赖本机桌面直控插件</strong></p>
   <p>无需 Python · 无需 Rust · 无浏览器沙盒隔离 · 零外部 API 依赖 · 原生支持 macOS 与 Windows</p>
-  <p>v2.2.1 | Pure Rust Native Binary | MIT License | Antigravity 2.0+ | macOS (arm64/x64) &amp; Windows (x64)</p>
+  <p>v2.3.0 | Pure Rust Native Binary | MIT License | Antigravity 2.0+ | macOS (arm64/x64) &amp; Windows (x64)</p>
   <p><strong>简体中文</strong> | <a href="README_EN.md">English</a></p>
   <p>
     <a href="#方式一发给-agent-一句话自动安装推荐">Agent 一键安装</a> |
@@ -87,7 +87,7 @@
 
 ## 核心能力与内置 MCP 工具
 
-安装并启用插件后，Antigravity 会自动加载内置技能 `computer-use` 与纯 Rust 原生本地 Stdio MCP 服务 `computer-use`（共 **11 个工具**）：
+安装并启用插件后，Antigravity 会自动加载内置技能 `computer-use` 与纯 Rust 原生本地 Stdio MCP 服务 `computer-use`（共 **13 个工具** + **侧边栏可视化控制台**）：
 
 | 工具名 | 作用说明 |
 | :--- | :--- |
@@ -102,8 +102,11 @@
 | `desktop_batch` | **一轮多步编排**：通过声明式 JSON 数组一次连续执行多个桌面动作、画板绘制或跨 App 协同步骤 |
 | `desktop_exec` | **纯 Rust 内嵌 Rhai 脚本沙箱**：持久会话（`session_id`）保留变量与多应用句柄（`app()`、`click_text()`、`draw_path()`、`screenshot_grid()`、`display()` 等），零 Python 依赖 |
 | `desktop_close_session` | 关闭并清理指定的持久桌面会话与悬浮控制层 |
+| `desktop_dashboard` | **内置可视化控制台面板**（可在 Antigravity 侧边栏与右侧 `+` 菜单直接打开）：查看版本/权限/HUD 状态，点击 **「检查更新 / 一键升级」** 热更新插件 |
+| `desktop_update` | 查询最新 GitHub Release（`action="check"`）或执行纯 Rust 零依赖一键热升级（`action="upgrade"`） |
 
 ### 关键特性
+- **插件内置可视化控制台与一键热升级**：基于 Antigravity 原生 MCP App（`ui://computer-use/dashboard.html`），可在左侧边栏、右侧 `+` 面板或对话中直接打开 **Computer Use 控制台**，实时查看版本、权限与 HUD 状态，一键点击 **「检查更新 / 一键升级」** 自动下载、验签、原子热替换并重载引擎（亦支持 `computer-use cli update`）。
 - **100% 纯 Rust 零环境依赖**：单一原生可执行程序同时承担 MCP Server、原生 60 FPS HUD 守护进程与 CLI，启动毫秒级、内存极低，彻底消除 Python 版本冲突、`.venv` 损坏与依赖安装失败问题。
 - **免截图零图语义定位（提速 5~15×、省 80%~95% Token）**：直连系统原生无障碍 API（macOS `AXUIElement` / Windows `EnumChildWindows`）+ 系统原生离线中英文 OCR（macOS Apple `Vision.framework` 神经引擎热调用 ~51ms；Windows 10/11 原生 WinRT `OcrEngine`）+ 纯 Rust 粗到精 ZNCC 图标模板匹配 + 帧差去重与内置像素字体 Set-of-Marks `[1][2]` 标注。
 - **设计师画板与白板绘图增强套件**：在无文字画布上可通过 `annotate_grid=true` 叠加自适应 Retina/高 DPI 的逻辑坐标网格标尺，配合 `desktop_draw` 实现无弧度直线、多点折线、Catmull-Rom 自由平滑曲线、正圆/椭圆/箭头，以及 `Shift+拖拽`（正圆/正方形）、`Space+拖拽`（抓手平移）、`Cmd/Ctrl+滚轮`（缩放画布）等修饰键伴随操作。
@@ -127,7 +130,7 @@
 
 ## 更新与卸载
 
-- **更新**：重新向 Agent 发送上方一键安装提示词，或下载最新 `computer-use-plugin.zip` 重新运行 `install.sh` / `install.ps1` 覆盖安装即可（自动清理旧版 Python 残留）。
+- **更新（推荐插件内一键升级）**：在 Antigravity 侧边栏 / 右侧 `+` 菜单打开 **Computer Use** 控制台点击 **「一键升级」**，或对 Agent 说「帮我检查并升级 computer-use 插件」，亦可在终端执行 `run-cli.sh update` / `run-cli.cmd update`（或重新运行 `install.sh` / `install.ps1` 覆盖安装）。
 - **卸载（推荐）**：直接在 Antigravity **自定义（Customizations）** 页面中找到 **Computer Use** 点击停用或卸载。
 - **命令行清理本地插件目录**：
   - macOS：`sh ./uninstall.sh --force-files`
