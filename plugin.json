@@ -1,0 +1,14 @@
+{
+  "name": "computer-use",
+  "displayName": "Computer Use",
+  "version": "1.1.0",
+  "description": "跨平台（macOS / Windows）直接观察并操控本机真实电脑桌面：支持全屏与区域截屏、高分屏坐标精准点击拖拽、中英文键盘输入、剪贴板粘贴与本机应用窗口控制。",
+  "logo": "assets/logo.png",
+  "homepage": "https://github.com/ZiPengWei/agy-computer-use",
+  "repository": "https://github.com/ZiPengWei/agy-computer-use",
+  "suggestedPrompts": [
+    "截屏看看我现在电脑桌面上打开了哪些应用窗口",
+    "帮我控制电脑打开浏览器并进入 Google 页面",
+    "检查本机桌面控制权限，并帮我打开计算器"
+  ]
+}

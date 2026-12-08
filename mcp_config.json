@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "computer-use": {
+      "command": "./scripts/run-mcp.sh",
+      "args": []
+    }
+  }
+}
