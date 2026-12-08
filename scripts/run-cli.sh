@@ -2,41 +2,30 @@
 set -eu
 
 PLUGIN_ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
-SAVED_PY=""
-if [ -f "$PLUGIN_ROOT/.python-bin" ]; then
-  SAVED_PY=$(head -n 1 "$PLUGIN_ROOT/.python-bin" | tr -d '\r\n')
-fi
+ARCH=$(uname -m)
+case "$ARCH" in
+  arm64|aarch64) PLAT="darwin-arm64" ;;
+  x86_64|amd64)  PLAT="darwin-x64" ;;
+  *)             PLAT="darwin-$ARCH" ;;
+esac
 
-find_python() {
-  for candidate in \
-    "${COMPUTER_USE_PYTHON:-}" \
-    "${MACOS_CUA_PYTHON:-}" \
-    "$SAVED_PY" \
-    "$PLUGIN_ROOT/.venv/bin/python" \
-    "$(command -v python3 2>/dev/null || true)" \
-    "$HOME/.pyenv/shims/python3" \
-    "$HOME/miniconda3/bin/python3" \
-    "$HOME/anaconda3/bin/python3" \
-    "/opt/homebrew/bin/python3" \
-    "/usr/local/bin/python3" \
-    "/usr/bin/python3"
-  do
-    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
-      if "$candidate" -c "import Quartz, AppKit, PIL" >/dev/null 2>&1; then
-        printf '%s\n' "$candidate"
-        return 0
-      fi
-    fi
-  done
-  return 1
-}
+BIN=""
+for candidate in \
+  "${COMPUTER_USE_BIN:-}" \
+  "$PLUGIN_ROOT/bin/$PLAT/computer-use" \
+  "$PLUGIN_ROOT/bin/computer-use" \
+  "$PLUGIN_ROOT/target/release/computer-use"
+do
+  if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+    BIN="$candidate"
+    break
+  fi
+done
 
-PY_BIN=$(find_python || true)
-if [ -z "$PY_BIN" ]; then
-  printf '%s\n' "Error: No python3 found with Quartz, AppKit, and Pillow. Re-run install.sh or set COMPUTER_USE_PYTHON." >&2
+if [ -z "$BIN" ]; then
+  printf '%s\n' "Error: Native computer-use binary not found for $PLAT. Re-run install.sh or download computer-use-plugin.zip from GitHub Releases." >&2
   exit 1
 fi
 
-cd "$PLUGIN_ROOT"
-export PYTHONPATH="${PLUGIN_ROOT}${PYTHONPATH:+:$PYTHONPATH}"
-exec "$PY_BIN" -m computer_use.cli "$@"
+export COMPUTER_USE_ROOT="$PLUGIN_ROOT"
+exec "$BIN" cli "$@"

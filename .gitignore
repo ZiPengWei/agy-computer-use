@@ -1,9 +1,9 @@
-__pycache__/
-*.pyc
-.venv/
+/target/
+/bin/
+/dist/
+/output/
+/.runtime/
+/.venv/
 .python-bin
-.runtime/
-output/
-dist/
 .DS_Store
-assets/logo-1024.png
+*.log

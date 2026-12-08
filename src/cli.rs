@@ -1,0 +1,370 @@
+use std::fs;
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+
+use crate::controller::DesktopController;
+use crate::hud_client::{hud_log_path, read_hud_pid, stop_hud_daemon};
+use crate::script_engine::{execute_batch, SessionManager};
+use crate::types::current_platform_name;
+use crate::vision_tools::{compute_frame_diff, draw_set_of_marks, find_icon_template};
+
+fn arg_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.windows(2)
+        .find(|w| w[0] == flag)
+        .map(|w| w[1].as_str())
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+pub fn run_cli(args: &[String]) -> Result<(), String> {
+    if args.is_empty() || has_flag(args, "-h") || has_flag(args, "--help") {
+        println!(
+            "computer-use cli v2.0.0\n\nSubcommands:\n  \
+             permissions [--request]\n  \
+             windows [--all]\n  \
+             inspect --app <NAME> [--max N] [--static] [--ocr]\n  \
+             find-text --app <NAME> --query <Q> [--exact] [--no-fuzzy] [--no-ocr]\n  \
+             click-text --app <NAME> --query <Q> [--button left|right] [--clicks N] [--occurrence I] [--no-hud]\n  \
+             screenshot [--app <NAME>] [--window-id ID] [--out <PATH>] [--som]\n  \
+             stop-hud\n  \
+             verify"
+        );
+        return Ok(());
+    }
+
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+
+    match sub {
+        "permissions" => {
+            let ctrl = DesktopController::new(false);
+            let req = has_flag(rest, "--request");
+            let perms = ctrl.permissions(req);
+            let (sw, sh) = ctrl.screen_size();
+            let front = ctrl.active_app();
+            let out = json!({
+                "platform": current_platform_name(),
+                "version": "2.0.0",
+                "permissions": perms,
+                "screen_size": { "width": sw, "height": sh },
+                "active_app": front
+            });
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            Ok(())
+        }
+        "windows" => {
+            let ctrl = DesktopController::new(false);
+            let on_screen = !has_flag(rest, "--all");
+            let wins = ctrl.list_windows(on_screen);
+            println!("{}", serde_json::to_string_pretty(&wins).unwrap_or_default());
+            Ok(())
+        }
+        "inspect" => {
+            let app = arg_val(rest, "--app").ok_or("inspect requires --app <NAME>")?;
+            let max_el = arg_val(rest, "--max")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(80);
+            let inc_static = has_flag(rest, "--static");
+            let inc_ocr = has_flag(rest, "--ocr");
+            let ctrl = DesktopController::new(false);
+            let res = ctrl.inspect_ui(app, max_el, inc_static, inc_ocr)?;
+            if has_flag(rest, "--json") {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+            } else {
+                println!("{}", res.summary);
+            }
+            Ok(())
+        }
+        "find-text" => {
+            let app = arg_val(rest, "--app").ok_or("find-text requires --app <NAME>")?;
+            let query = arg_val(rest, "--query").ok_or("find-text requires --query <TEXT>")?;
+            let mode = if has_flag(rest, "--exact") {
+                "exact"
+            } else {
+                "contains"
+            };
+            let fuzzy = !has_flag(rest, "--no-fuzzy");
+            let use_ocr = !has_flag(rest, "--no-ocr");
+            let ctrl = DesktopController::new(false);
+            let hits = ctrl.find_text(app, query, mode, fuzzy, use_ocr)?;
+            println!("{}", serde_json::to_string_pretty(&hits).unwrap_or_default());
+            Ok(())
+        }
+        "click-text" => {
+            let app = arg_val(rest, "--app").ok_or("click-text requires --app <NAME>")?;
+            let query = arg_val(rest, "--query").ok_or("click-text requires --query <TEXT>")?;
+            let button = arg_val(rest, "--button").unwrap_or("left");
+            let clicks = arg_val(rest, "--clicks")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(1);
+            let occ = arg_val(rest, "--occurrence")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            let show_hud = !has_flag(rest, "--no-hud");
+            let ctrl = DesktopController::new(show_hud);
+            let m = ctrl.click_text(app, query, button, clicks, occ, "contains", true, true)?;
+            println!("{}", serde_json::to_string_pretty(&m).unwrap_or_default());
+            Ok(())
+        }
+        "screenshot" => {
+            let ctrl = DesktopController::new(false);
+            let out_path = PathBuf::from(arg_val(rest, "--out").unwrap_or("screenshot.png"));
+            let som = has_flag(rest, "--som");
+            let img = if let Some(app) = arg_val(rest, "--app") {
+                let mut target = ctrl.app(app, false, true)?;
+                let raw = target.screenshot()?;
+                if som {
+                    let els = target.elements(120, false);
+                    draw_set_of_marks(&raw, &els, Some((target.bounds.width, target.bounds.height)))
+                } else {
+                    raw
+                }
+            } else if let Some(wid_s) = arg_val(rest, "--window-id") {
+                let wid = wid_s.parse::<u64>().map_err(|_| "Invalid --window-id")?;
+                ctrl.screenshot_window(wid)?
+            } else {
+                ctrl.screenshot(None)?
+            };
+            img.save(&out_path)
+                .map_err(|e| format!("Failed to save {}: {e}", out_path.display()))?;
+            println!(
+                "Saved {} ({}x{})",
+                out_path.display(),
+                img.width(),
+                img.height()
+            );
+            Ok(())
+        }
+        "stop-hud" => {
+            let stopped = stop_hud_daemon();
+            println!("{}", json!({ "stopped": stopped }));
+            Ok(())
+        }
+        "verify" => run_live_verify(),
+        other => Err(format!("Unknown cli subcommand: {other}")),
+    }
+}
+
+fn run_live_verify() -> Result<(), String> {
+    println!("=== computer-use v2.0.0 Pure-Rust Live Desktop Verification ===");
+    let _ = stop_hud_daemon();
+    let log_file = hud_log_path();
+    if log_file.exists() {
+        let _ = fs::remove_file(&log_file);
+    }
+
+    let ctrl = DesktopController::new(true);
+    let perms = ctrl.permissions(false);
+    let (sw, sh) = ctrl.screen_size();
+    println!(
+        "[PASS] Permissions & Screen: platform={}, screen={}x{}, screen_recording={}, accessibility={}",
+        current_platform_name(),
+        sw,
+        sh,
+        perms.screen_recording,
+        perms.accessibility
+    );
+    if !perms.screen_recording || !perms.accessibility {
+        return Err("Missing OS permissions (Screen Recording or Accessibility)".into());
+    }
+
+    let front_before = ctrl.active_app();
+    let wins = ctrl.list_windows(true);
+    println!(
+        "[PASS] Window enumeration: {} visible windows; foreground=\"{}\" (pid={})",
+        wins.len(),
+        front_before.name,
+        front_before.pid
+    );
+
+    // 1. Background app launch & zero focus theft
+    #[cfg(target_os = "macos")]
+    let calc_name = "Calculator";
+    #[cfg(target_os = "windows")]
+    let calc_name = "calc";
+
+    let already_open = ctrl.resolve_app_window(calc_name).is_some();
+    let mut calc = ctrl.app(calc_name, true, true)?;
+    thread::sleep(Duration::from_millis(300));
+    let front_after_open = ctrl.active_app();
+    if front_before.pid > 0 && front_after_open.pid != front_before.pid {
+        return Err(format!(
+            "Focus theft detected on background open! before={}({}), after={}({})",
+            front_before.name, front_before.pid, front_after_open.name, front_after_open.pid
+        ));
+    }
+    println!(
+        "[PASS] Background launch & zero focus theft: attached \"{}\" (wid={}, pid={}, occluded={})",
+        calc.owner, calc.window_id, calc.pid, calc.occluded
+    );
+
+    // 2. Zero-screenshot native AX / UIA inspection
+    let t0 = Instant::now();
+    let insp = calc.inspect_ui(120, true, false)?;
+    let ax_ms = t0.elapsed().as_millis();
+    println!(
+        "[PASS] Zero-screenshot inspect_ui: {} controls in {}ms",
+        insp.element_count, ax_ms
+    );
+    #[cfg(target_os = "macos")]
+    if insp.element_count < 15 {
+        return Err(format!(
+            "Expected >=15 native AX controls in Calculator, got {}",
+            insp.element_count
+        ));
+    }
+
+    // 3. Zero-screenshot semantic clicking: Clear -> 8 * 9 = 72
+    let _ = calc.click_text("全部清除|清除|All Clear|Clear|AC|C", "left", 1, 0, "contains", false, false);
+    thread::sleep(Duration::from_millis(80));
+    let m8 = calc.click_text("8", "left", 1, 0, "exact", false, true)?;
+    let mmul = calc.click_text("乘|×|*|Multiply", "left", 1, 0, "contains", false, true)?;
+    let m9 = calc.click_text("9", "left", 1, 0, "exact", false, true)?;
+    let meq = calc.click_text("等于|=|Equals", "left", 1, 0, "contains", false, true)?;
+    thread::sleep(Duration::from_millis(220));
+    println!(
+        "[PASS] Zero-screenshot click_text (8 * 9 =): sources=[{}, {}, {}, {}]",
+        m8.source, mmul.source, m9.source, meq.source
+    );
+
+    // 4. Native offline OCR on isolated background window capture (cold + warm timing)
+    let shot = calc.screenshot()?;
+    let t_ocr = Instant::now();
+    let ocr_lines = ctrl.ocr_image(&shot, Some((calc.bounds.width, calc.bounds.height)));
+    let ocr_ms = t_ocr.elapsed().as_millis();
+    let t_ocr_warm = Instant::now();
+    let _ = ctrl.ocr_image(&shot, Some((calc.bounds.width, calc.bounds.height)));
+    let ocr_warm_ms = t_ocr_warm.elapsed().as_millis();
+    let ocr_joined: String = ocr_lines
+        .iter()
+        .map(|l| l.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let line_72 = ocr_lines.iter().find(|l| l.text.contains("72"));
+    if line_72.is_none() {
+        return Err(format!(
+            "Native offline OCR did not detect '72' in Calculator! OCR lines ({ocr_ms}ms): {ocr_joined}"
+        ));
+    }
+    println!(
+        "[PASS] Native offline OCR verified '72' (cold={}ms, warm={}ms, {} lines)",
+        ocr_ms,
+        ocr_warm_ms,
+        ocr_lines.len()
+    );
+
+    // 5. HUD daemon liveness, Z-order & zero error log
+    thread::sleep(Duration::from_millis(250));
+    let hud_pid = read_hud_pid();
+    if hud_pid == 0 {
+        return Err("HUD daemon is not running after action".into());
+    }
+    if log_file.exists() {
+        let log_txt = fs::read_to_string(&log_file).unwrap_or_default();
+        if !log_txt.trim().is_empty() {
+            return Err(format!("HUD daemon log is non-empty:\n{log_txt}"));
+        }
+    }
+    println!("[PASS] Native HUD daemon alive (pid={hud_pid}) with empty error log");
+
+    // 6. Vision tools: frame-diff dedup, Set-of-Marks, and ZNCC icon match
+    let diff_same = compute_frame_diff(&shot, &shot);
+    if diff_same > 0.001 {
+        return Err(format!("Expected 0% self frame-diff, got {diff_same}"));
+    }
+    let som_img = draw_set_of_marks(&shot, &insp.elements, Some((calc.bounds.width, calc.bounds.height)));
+    if som_img.width() != shot.width() || som_img.height() != shot.height() {
+        return Err("Set-of-Marks output dimensions mismatch".into());
+    }
+    // Crop a unique high-contrast patch around the detected '72' result area and verify ZNCC self-match
+    let (up_x, up_y) = crate::vision_tools::compute_upscale_factors(
+        (shot.width(), shot.height()),
+        Some((calc.bounds.width, calc.bounds.height)),
+    );
+    let pw = 96u32.min(shot.width() / 2).max(24);
+    let ph = 64u32.min(shot.height() / 3).max(24);
+    let (cx, cy) = if let Some(ln) = line_72 {
+        let bx = ((ln.center.x as f64) * up_x).round() as u32;
+        let by = ((ln.center.y as f64) * up_y).round() as u32;
+        (
+            bx.saturating_sub(pw / 2).min(shot.width().saturating_sub(pw)),
+            by.saturating_sub(ph / 2).min(shot.height().saturating_sub(ph)),
+        )
+    } else {
+        (
+            (shot.width() / 4).min(shot.width().saturating_sub(pw)),
+            (shot.height() / 4).min(shot.height().saturating_sub(ph)),
+        )
+    };
+    let patch = image::imageops::crop_imm(&shot, cx, cy, pw, ph).to_image();
+    let icon_hits = find_icon_template(&shot, &patch, 0.90, 3);
+    let best_icon = icon_hits
+        .first()
+        .ok_or("ZNCC icon template self-match failed")?;
+    let err_px = (best_icon.bounds.x - cx as i32)
+        .abs()
+        .max((best_icon.bounds.y - cy as i32).abs());
+    if err_px > 2 {
+        return Err(format!(
+            "ZNCC match offset too high: {err_px}px (expected ({cx},{cy}), got ({},{}), score={:.4})",
+            best_icon.bounds.x, best_icon.bounds.y, best_icon.score
+        ));
+    }
+    println!(
+        "[PASS] Pure-Rust vision tools: frame_diff={diff_same:.4}%, SoM={}x{}, ZNCC score={:.4} (offset={err_px}px)",
+        som_img.width(),
+        som_img.height(),
+        best_icon.score
+    );
+
+    // 7. Embedded Rhai scripting multi-turn persistence + live AppHandle
+    let sm = SessionManager::new();
+    let _ = sm.exec("verify_sess", "let a = 40; let b = 2;", false)?;
+    let r2 = sm.exec(
+        "verify_sess",
+        &format!("let w = app(\"{calc_name}\"); print(w.info().owner); a + b"),
+        false,
+    )?;
+    if r2.result.as_deref() != Some("42") {
+        return Err(format!("Rhai persistence check failed: {:?}", r2.result));
+    }
+    sm.close("verify_sess");
+    println!("[PASS] Embedded Rhai multi-turn session & AppHandle verified (40+2=42)");
+
+    // 8. Declarative batch execution
+    let batch_steps = vec![
+        json!({ "action": "find_text", "app": calc_name, "query": "72", "use_ocr": true }),
+        json!({ "action": "sleep", "seconds": 0.05 }),
+    ];
+    let b_out = execute_batch(&ctrl, &batch_steps, None)?;
+    if b_out.logs.len() < 2 {
+        return Err("desktop_batch returned fewer logs than expected".into());
+    }
+    println!("[PASS] Declarative desktop_batch verified ({} steps)", b_out.logs.len());
+
+    // 9. Final zero-focus-theft check & cleanup
+    let front_end = ctrl.active_app();
+    if front_before.pid > 0 && front_end.pid != front_before.pid {
+        return Err(format!(
+            "Focus theft detected during verify! before={}({}), after={}({})",
+            front_before.name, front_before.pid, front_end.name, front_end.pid
+        ));
+    }
+    println!(
+        "[PASS] Zero focus theft across entire test (foreground stayed \"{}\")",
+        front_end.name
+    );
+
+    calc.clear_hud();
+    if !already_open {
+        let _ = ctrl.quit_app(calc_name);
+    }
+    let _ = stop_hud_daemon();
+    println!("=== ALL CHECKS PASSED ===");
+    Ok(())
+}

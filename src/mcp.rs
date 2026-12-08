@@ -1,0 +1,636 @@
+use std::io::{self, BufRead, Write};
+use std::sync::Arc;
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use image::imageops::{resize, FilterType};
+use image::RgbaImage;
+use serde_json::{json, Value};
+
+use crate::controller::DesktopController;
+use crate::script_engine::{execute_batch, SessionManager};
+use crate::types::{current_platform_name, Bounds};
+use crate::vision_tools::{draw_set_of_marks, encode_png_bytes};
+
+fn downscale_if_needed(img: RgbaImage, max_width: u32) -> RgbaImage {
+    if max_width == 0 || img.width() <= max_width {
+        return img;
+    }
+    let ratio = (max_width as f64) / (img.width() as f64);
+    let nh = ((img.height() as f64) * ratio).round().max(1.0) as u32;
+    resize(&img, max_width, nh, FilterType::Triangle)
+}
+
+fn image_content_block(img: &RgbaImage, max_width: u32) -> Result<Value, String> {
+    let scaled = downscale_if_needed(img.clone(), max_width);
+    let png = encode_png_bytes(&scaled)?;
+    Ok(json!({
+        "type": "image",
+        "data": B64.encode(png),
+        "mimeType": "image/png"
+    }))
+}
+
+fn text_content_block(text: impl Into<String>) -> Value {
+    json!({
+        "type": "text",
+        "text": text.into()
+    })
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "desktop_permissions",
+            "description": "Check OS desktop automation permissions (macOS Screen Recording & Accessibility, or Windows readiness). Optionally request macOS system prompts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "request": { "type": "boolean", "description": "Trigger OS permission prompts if missing (default false)." }
+                }
+            }
+        },
+        {
+            "name": "desktop_windows",
+            "description": "List desktop application windows in front-to-back Z-order with window_id, owner, pid, title, bounds, z_index, and occluded status.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "on_screen_only": { "type": "boolean", "description": "Return only visible on-screen windows (default true)." }
+                }
+            }
+        },
+        {
+            "name": "desktop_inspect_ui",
+            "description": "Zero-screenshot native accessibility/UI-tree inspection of a target application window (returns numbered controls [1][2]... with roles, labels, and coordinates; optional native offline OCR).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string", "description": "Application name, window title substring, or numeric window_id." },
+                    "max_elements": { "type": "integer", "description": "Maximum UI elements to return (default 80)." },
+                    "include_static_text": { "type": "boolean", "description": "Include static text labels in UI tree (default false)." },
+                    "include_ocr": { "type": "boolean", "description": "Also run native offline OCR (macOS Vision / Windows WinRT) on the window (default false)." }
+                },
+                "required": ["app"]
+            }
+        },
+        {
+            "name": "desktop_find_text",
+            "description": "Locate visible text or button labels inside a target window without taking a screenshot to the LLM (Stage 1 native AX/UIA tree, Stage 2 native offline OCR fallback). Supports '|' separated synonyms like '确定|OK'.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string", "description": "Target application name, title substring, or numeric window_id." },
+                    "query": { "type": "string", "description": "Text to locate (supports '|' OR-queries such as '乘|×|*')." },
+                    "match_mode": { "type": "string", "enum": ["contains", "exact"], "description": "Match mode (default 'contains')." },
+                    "fuzzy": { "type": "boolean", "description": "Allow fuzzy matching fallback (default true)." },
+                    "use_ocr": { "type": "boolean", "description": "Fallback to native offline OCR if AX/UIA does not match (default true)." }
+                },
+                "required": ["app", "query"]
+            }
+        },
+        {
+            "name": "desktop_click_text",
+            "description": "Find and click a UI control or text directly inside a target application window in the background without stealing focus or hijacking the physical mouse.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string", "description": "Target application name, title substring, or numeric window_id." },
+                    "query": { "type": "string", "description": "Text or label to click (supports '|' alternatives)." },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default 'left')." },
+                    "clicks": { "type": "integer", "description": "Click count (default 1; 2 for double-click)." },
+                    "occurrence": { "type": "integer", "description": "0-based match index when multiple matches exist (default 0)." },
+                    "match_mode": { "type": "string", "enum": ["contains", "exact"], "description": "Match mode (default 'contains')." },
+                    "fuzzy": { "type": "boolean", "description": "Allow fuzzy matching fallback (default true)." },
+                    "use_ocr": { "type": "boolean", "description": "Allow native offline OCR fallback (default true)." },
+                    "show_hud": { "type": "boolean", "description": "Show Z-ordered window HUD & simulated cursor (default true)." }
+                },
+                "required": ["app", "query"]
+            }
+        },
+        {
+            "name": "desktop_wait_text",
+            "description": "Poll a target window until specified text appears (AX/UIA + native offline OCR) or timeout expires.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string", "description": "Target application name, title substring, or numeric window_id." },
+                    "query": { "type": "string", "description": "Text to wait for (supports '|' alternatives)." },
+                    "timeout": { "type": "number", "description": "Timeout in seconds (default 8.0)." },
+                    "poll_interval": { "type": "number", "description": "Polling interval in seconds (default 0.3)." },
+                    "match_mode": { "type": "string", "enum": ["contains", "exact"] },
+                    "fuzzy": { "type": "boolean" },
+                    "use_ocr": { "type": "boolean" }
+                },
+                "required": ["app", "query"]
+            }
+        },
+        {
+            "name": "desktop_screenshot",
+            "description": "Capture the full desktop, a screen region, or an isolated background application window (even when occluded). Supports Set-of-Marks [1][2] overlay and frame-diff deduplication.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string", "description": "Optional app name / window title to capture cleanly in background." },
+                    "window_id": { "type": "integer", "description": "Optional explicit window_id to capture." },
+                    "region": {
+                        "type": "array",
+                        "items": { "type": "integer" },
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "Optional screen crop [x, y, width, height]."
+                    },
+                    "annotate_som": { "type": "boolean", "description": "Draw numbered Set-of-Marks [1][2] boxes over native controls (default false)." },
+                    "skip_if_unchanged": { "type": "boolean", "description": "Skip sending PNG image if frame difference vs previous screenshot is <= diff_threshold (default false)." },
+                    "diff_threshold": { "type": "number", "description": "Percentage threshold for unchanged detection (default 0.4)." },
+                    "max_width": { "type": "integer", "description": "Optional max image width in pixels for token efficiency (default 1440)." }
+                }
+            }
+        },
+        {
+            "name": "desktop_batch",
+            "description": "Execute a multi-step declarative JSON sequence of desktop & multi-app actions in one round-trip (open_app, inspect_ui, find_text, click_text, wait_text, click_element, click, double_click, right_click, move_to, drag_to, scroll, write, paste_text, press, hotkey, wait_change, wait_stable, sleep, screenshot, clear_hud).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "description": "Ordered list of step objects, each containing 'action' and action-specific parameters.",
+                        "items": { "type": "object" }
+                    },
+                    "app": { "type": "string", "description": "Optional default app name applied to steps that omit 'app'." },
+                    "show_hud": { "type": "boolean", "description": "Show Z-ordered HUD overlay during execution (default true)." }
+                },
+                "required": ["steps"]
+            }
+        },
+        {
+            "name": "desktop_exec",
+            "description": "Run embedded Rhai script with persistent per-session variables and multi-app handles (e.g. let c = app(\"Calculator\"); c.click_text(\"8\"); let img = c.screenshot(); display(img);). Zero Python or external runtime required.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "code": { "type": "string", "description": "Rhai script source code to execute." },
+                    "session_id": { "type": "string", "description": "Persistent session identifier (default 'default')." },
+                    "show_hud": { "type": "boolean", "description": "Show Z-ordered HUD overlay during execution (default true)." }
+                },
+                "required": ["code"]
+            }
+        },
+        {
+            "name": "desktop_close_session",
+            "description": "Close a persistent desktop_exec Rhai session and clear its HUD overlays.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "description": "Session identifier to close (default 'default')." }
+                }
+            }
+        }
+    ])
+}
+
+struct McpState {
+    read_ctrl: Arc<DesktopController>,
+    action_ctrl: Arc<DesktopController>,
+    sessions: SessionManager,
+}
+
+impl McpState {
+    fn new() -> Self {
+        Self {
+            read_ctrl: DesktopController::new(false),
+            action_ctrl: DesktopController::new(true),
+            sessions: SessionManager::new(),
+        }
+    }
+
+    fn call_tool(&self, name: &str, args: &Value) -> Result<Vec<Value>, String> {
+        match name {
+            "desktop_permissions" => {
+                let req = args.get("request").and_then(Value::as_bool).unwrap_or(false);
+                let perms = self.read_ctrl.permissions(req);
+                let (sw, sh) = self.read_ctrl.screen_size();
+                let front = self.read_ctrl.active_app();
+                let payload = json!({
+                    "platform": current_platform_name(),
+                    "engine": "rust-native-v2",
+                    "permissions": perms,
+                    "screen_size": { "width": sw, "height": sh },
+                    "active_app": front
+                });
+                Ok(vec![text_content_block(
+                    serde_json::to_string_pretty(&payload).unwrap_or_default(),
+                )])
+            }
+            "desktop_windows" => {
+                let on_screen = args
+                    .get("on_screen_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let wins = self.read_ctrl.list_windows(on_screen);
+                Ok(vec![text_content_block(
+                    serde_json::to_string_pretty(&wins).unwrap_or_default(),
+                )])
+            }
+            "desktop_inspect_ui" => {
+                let app = args
+                    .get("app")
+                    .and_then(Value::as_str)
+                    .ok_or("Missing required argument 'app'")?;
+                let max_el = args
+                    .get("max_elements")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(80) as usize;
+                let inc_static = args
+                    .get("include_static_text")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let inc_ocr = args
+                    .get("include_ocr")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let res = self
+                    .read_ctrl
+                    .inspect_ui(app, max_el, inc_static, inc_ocr)?;
+                Ok(vec![text_content_block(res.summary)])
+            }
+            "desktop_find_text" => {
+                let app = args
+                    .get("app")
+                    .and_then(Value::as_str)
+                    .ok_or("Missing required argument 'app'")?;
+                let query = args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .ok_or("Missing required argument 'query'")?;
+                let mode = args
+                    .get("match_mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("contains");
+                let fuzzy = args.get("fuzzy").and_then(Value::as_bool).unwrap_or(true);
+                let use_ocr = args.get("use_ocr").and_then(Value::as_bool).unwrap_or(true);
+                let hits = self.read_ctrl.find_text(app, query, mode, fuzzy, use_ocr)?;
+                let payload = json!({
+                    "app": app,
+                    "query": query,
+                    "count": hits.len(),
+                    "matches": hits
+                });
+                Ok(vec![text_content_block(
+                    serde_json::to_string_pretty(&payload).unwrap_or_default(),
+                )])
+            }
+            "desktop_click_text" => {
+                let app = args
+                    .get("app")
+                    .and_then(Value::as_str)
+                    .ok_or("Missing required argument 'app'")?;
+                let query = args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .ok_or("Missing required argument 'query'")?;
+                let button = args
+                    .get("button")
+                    .and_then(Value::as_str)
+                    .unwrap_or("left");
+                let clicks = args.get("clicks").and_then(Value::as_u64).unwrap_or(1) as u32;
+                let occ = args.get("occurrence").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let mode = args
+                    .get("match_mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("contains");
+                let fuzzy = args.get("fuzzy").and_then(Value::as_bool).unwrap_or(true);
+                let use_ocr = args.get("use_ocr").and_then(Value::as_bool).unwrap_or(true);
+                let show_hud = args
+                    .get("show_hud")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+
+                self.action_ctrl.set_hud(show_hud);
+                let m = self.action_ctrl.click_text(
+                    app, query, button, clicks, occ, mode, fuzzy, use_ocr,
+                )?;
+                Ok(vec![text_content_block(
+                    serde_json::to_string_pretty(&m).unwrap_or_default(),
+                )])
+            }
+            "desktop_wait_text" => {
+                let app = args
+                    .get("app")
+                    .and_then(Value::as_str)
+                    .ok_or("Missing required argument 'app'")?;
+                let query = args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .ok_or("Missing required argument 'query'")?;
+                let timeout = args.get("timeout").and_then(Value::as_f64).unwrap_or(8.0);
+                let poll = args
+                    .get("poll_interval")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.3);
+                let mode = args
+                    .get("match_mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("contains");
+                let fuzzy = args.get("fuzzy").and_then(Value::as_bool).unwrap_or(true);
+                let use_ocr = args.get("use_ocr").and_then(Value::as_bool).unwrap_or(true);
+                let m = self
+                    .read_ctrl
+                    .wait_text(app, query, timeout, poll, mode, fuzzy, use_ocr)?;
+                Ok(vec![text_content_block(
+                    serde_json::to_string_pretty(&m).unwrap_or_default(),
+                )])
+            }
+            "desktop_screenshot" => {
+                let app_opt = args.get("app").and_then(Value::as_str).filter(|s| !s.is_empty());
+                let wid_opt = args.get("window_id").and_then(Value::as_u64);
+                let som = args
+                    .get("annotate_som")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let skip_unchanged = args
+                    .get("skip_if_unchanged")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let diff_thresh = args
+                    .get("diff_threshold")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.4);
+                let max_width = args
+                    .get("max_width")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1440) as u32;
+
+                let (img, cache_key, meta_text) = if let Some(app_name) = app_opt {
+                    let mut target = self.read_ctrl.app(app_name, false, true)?;
+                    let raw = target.screenshot()?;
+                    let key = format!("win:{}", target.window_id);
+                    if skip_unchanged {
+                        let (same, diff) = self.read_ctrl.check_frame_unchanged(&key, &raw, diff_thresh);
+                        if same {
+                            return Ok(vec![text_content_block(format!(
+                                "Unchanged window screenshot skipped ({}, wid={}, diff={diff:.4}% <= {diff_thresh}%)",
+                                target.owner, target.window_id
+                            ))]);
+                        }
+                    } else {
+                        let _ = self.read_ctrl.check_frame_unchanged(&key, &raw, -1.0);
+                    }
+                    let mut out_img = raw;
+                    let mut summary = format!(
+                        "Captured window \"{}\" (wid={}, pid={}, logical {}x{}, image {}x{})",
+                        target.owner,
+                        target.window_id,
+                        target.pid,
+                        target.bounds.width,
+                        target.bounds.height,
+                        out_img.width(),
+                        out_img.height()
+                    );
+                    if som {
+                        let els = target.elements(120, false);
+                        out_img = draw_set_of_marks(
+                            &out_img,
+                            &els,
+                            Some((target.bounds.width, target.bounds.height)),
+                        );
+                        summary.push('\n');
+                        summary.push_str(&crate::vision_tools::format_elements_table(&els, 80));
+                    }
+                    (out_img, key, summary)
+                } else if let Some(wid) = wid_opt {
+                    let raw = self.read_ctrl.screenshot_window(wid)?;
+                    let key = format!("win:{wid}");
+                    if skip_unchanged {
+                        let (same, diff) = self.read_ctrl.check_frame_unchanged(&key, &raw, diff_thresh);
+                        if same {
+                            return Ok(vec![text_content_block(format!(
+                                "Unchanged window screenshot skipped (wid={wid}, diff={diff:.4}% <= {diff_thresh}%)"
+                            ))]);
+                        }
+                    } else {
+                        let _ = self.read_ctrl.check_frame_unchanged(&key, &raw, -1.0);
+                    }
+                    let meta = format!("Captured window wid={wid} ({}x{})", raw.width(), raw.height());
+                    (raw, key, meta)
+                } else {
+                    let region = args.get("region").and_then(Value::as_array).and_then(|arr| {
+                        if arr.len() == 4 {
+                            Some(Bounds {
+                                x: arr[0].as_i64()? as i32,
+                                y: arr[1].as_i64()? as i32,
+                                width: arr[2].as_i64()? as i32,
+                                height: arr[3].as_i64()? as i32,
+                            })
+                        } else {
+                            None
+                        }
+                    });
+                    let raw = self.read_ctrl.screenshot(region)?;
+                    let key = match region {
+                        Some(r) => format!("region:{},{},{},{}", r.x, r.y, r.width, r.height),
+                        None => "screen:full".to_string(),
+                    };
+                    if skip_unchanged {
+                        let (same, diff) = self.read_ctrl.check_frame_unchanged(&key, &raw, diff_thresh);
+                        if same {
+                            return Ok(vec![text_content_block(format!(
+                                "Unchanged desktop screenshot skipped ({key}, diff={diff:.4}% <= {diff_thresh}%)"
+                            ))]);
+                        }
+                    } else {
+                        let _ = self.read_ctrl.check_frame_unchanged(&key, &raw, -1.0);
+                    }
+                    let meta = format!("Captured desktop {key} ({}x{})", raw.width(), raw.height());
+                    (raw, key, meta)
+                };
+
+                let _ = cache_key;
+                let img_block = image_content_block(&img, max_width)?;
+                Ok(vec![text_content_block(meta_text), img_block])
+            }
+            "desktop_batch" => {
+                let steps = args
+                    .get("steps")
+                    .and_then(Value::as_array)
+                    .ok_or("Missing required array argument 'steps'")?;
+                let default_app = args.get("app").and_then(Value::as_str);
+                let show_hud = args
+                    .get("show_hud")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                self.action_ctrl.set_hud(show_hud);
+                let out = execute_batch(&self.action_ctrl, steps, default_app)?;
+                let mut content = Vec::new();
+                let summary = if out.logs.is_empty() {
+                    "Batch completed (0 log lines)".to_string()
+                } else {
+                    out.logs.join("\n")
+                };
+                content.push(text_content_block(summary));
+                for (_label, img) in out.images {
+                    content.push(image_content_block(&img, 1440)?);
+                }
+                Ok(content)
+            }
+            "desktop_exec" => {
+                let code = args
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .ok_or("Missing required argument 'code'")?;
+                let sid = args
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default");
+                let show_hud = args
+                    .get("show_hud")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let out = self.sessions.exec(sid, code, show_hud)?;
+                let mut parts = Vec::new();
+                if !out.logs.is_empty() {
+                    parts.push(out.logs.join("\n"));
+                }
+                if let Some(res) = out.result {
+                    parts.push(format!("=> {res}"));
+                }
+                let txt = if parts.is_empty() {
+                    "(ok)".to_string()
+                } else {
+                    parts.join("\n")
+                };
+                let mut content = vec![text_content_block(txt)];
+                for (_label, img) in out.images {
+                    content.push(image_content_block(&img, 1440)?);
+                }
+                Ok(content)
+            }
+            "desktop_close_session" => {
+                let sid = args
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default");
+                let existed = self.sessions.close(sid);
+                Ok(vec![text_content_block(
+                    json!({ "session_id": sid, "closed": existed }).to_string(),
+                )])
+            }
+            other => Err(format!("Unknown MCP tool: {other}")),
+        }
+    }
+}
+
+pub fn run_mcp_server() -> Result<(), String> {
+    let state = McpState::new();
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+
+    for line_res in stdin.lock().lines() {
+        let line = match line_res {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                });
+                let _ = writeln!(out, "{err_resp}");
+                let _ = out.flush();
+                continue;
+            }
+        };
+
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        // JSON-RPC notifications have no "id" and must not receive a response
+        if id.is_none() {
+            continue;
+        }
+        let id_val = id.unwrap();
+
+        let response = match method {
+            "initialize" => {
+                let client_ver = params
+                    .get("protocolVersion")
+                    .and_then(Value::as_str)
+                    .unwrap_or("2024-11-05");
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "result": {
+                        "protocolVersion": client_ver,
+                        "capabilities": {
+                            "tools": {}
+                        },
+                        "serverInfo": {
+                            "name": "computer-use",
+                            "version": "2.0.0"
+                        }
+                    }
+                })
+            }
+            "ping" => json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "result": {}
+            }),
+            "tools/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "result": {
+                    "tools": tool_definitions()
+                }
+            }),
+            "tools/call" => {
+                let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let tool_args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                match state.call_tool(tool_name, &tool_args) {
+                    Ok(content) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id_val,
+                        "result": {
+                            "content": content,
+                            "isError": false
+                        }
+                    }),
+                    Err(err_msg) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id_val,
+                        "result": {
+                            "content": [text_content_block(err_msg)],
+                            "isError": true
+                        }
+                    }),
+                }
+            }
+            other => json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "error": {
+                    "code": -32601,
+                    "message": format!("Method not found: {other}")
+                }
+            }),
+        };
+
+        writeln!(out, "{response}").map_err(|e| format!("stdout write failed: {e}"))?;
+        out.flush().map_err(|e| format!("stdout flush failed: {e}"))?;
+    }
+
+    Ok(())
+}

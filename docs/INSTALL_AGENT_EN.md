@@ -1,6 +1,6 @@
 # Agent Installation Runbook
 
-This runbook is written for **Antigravity**, **Codex**, **Claude Code**, and other local command-capable AI agents to install and verify the **Computer Use** plugin cleanly with zero manual setup. Installation makes no external LLM calls and never modifies the Antigravity application binary.
+This runbook is written for **Antigravity**, **Codex**, **Claude Code**, and other local command-capable AI agents to install and verify the **Computer Use (v2.0.0 Pure-Rust Zero-Dependency)** plugin with zero manual setup. **No Python, no Rust toolchain, no `.venv`, no external API keys**, and no modifications to the Antigravity application binary are required.
 
 ---
 
@@ -15,24 +15,35 @@ This runbook is written for **Antigravity**, **Codex**, **Claude Code**, and oth
 
 ## Procedure
 
-### Step 1: Locate or fetch the plugin source
+### Step 1: Locate or fetch the plugin bundle
 - **Local extracted folder**: If the current directory (or user-provided path) contains `plugin.json` with `"name": "computer-use"`, use it directly as `SRC_DIR`.
-- **Install from GitHub**: Shallow-clone into a temporary directory (or download and unzip `computer-use-plugin.zip` from the latest Release):
-  - macOS / Linux:
+- **Install from GitHub (prefer downloading the prebuilt 3-platform Release ZIP, with git clone fallback)**:
+  - macOS:
     ```sh
     TMP_DIR=$(mktemp -d)
-    git clone --depth 1 https://github.com/ZiPengWei/agy-computer-use.git "$TMP_DIR/agy-computer-use"
-    SRC_DIR="$TMP_DIR/agy-computer-use"
+    if curl -fsSL "https://github.com/ZiPengWei/agy-computer-use/releases/latest/download/computer-use-plugin.zip" -o "$TMP_DIR/plugin.zip" && unzip -q "$TMP_DIR/plugin.zip" -d "$TMP_DIR/src"; then
+      SRC_DIR="$TMP_DIR/src"
+    else
+      git clone --depth 1 https://github.com/ZiPengWei/agy-computer-use.git "$TMP_DIR/src"
+      SRC_DIR="$TMP_DIR/src"
+    fi
     ```
   - Windows (PowerShell):
     ```powershell
     $TmpDir = Join-Path $env:TEMP ("agy-cua-" + [guid]::NewGuid().ToString("N").Substring(0,8))
-    git clone --depth 1 https://github.com/ZiPengWei/agy-computer-use.git $TmpDir
-    $SrcDir = $TmpDir
+    New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
+    $ZipPath = Join-Path $TmpDir "plugin.zip"
+    $SrcDir = Join-Path $TmpDir "src"
+    try {
+      Invoke-WebRequest -Uri "https://github.com/ZiPengWei/agy-computer-use/releases/latest/download/computer-use-plugin.zip" -OutFile $ZipPath -UseBasicParsing
+      Expand-Archive -Path $ZipPath -DestinationPath $SrcDir -Force
+    } catch {
+      git clone --depth 1 https://github.com/ZiPengWei/agy-computer-use.git $SrcDir
+    }
     ```
 
-### Step 2: Run the unified platform installer
-- **macOS / Linux**:
+### Step 2: Run the unified zero-dependency installer
+- **macOS**:
   ```sh
   cd "$SRC_DIR" && sh ./install.sh
   ```
@@ -43,16 +54,14 @@ This runbook is written for **Antigravity**, **Codex**, **Claude Code**, and oth
   ```
 
 The installer automatically:
-- Copies the plugin bundle into `~/.gemini/config/plugins/computer-use` (`%USERPROFILE%\.gemini\config\plugins\computer-use` on Windows);
-- Checks for a Python 3.10+ interpreter with required dependencies and, if missing, creates an isolated `.venv` inside the plugin directory to install `requirements-macos.txt` or `requirements-windows.txt`;
-- Writes the local `.python-bin` pointer and `mcp_config.json`.
-
-> If Python 3.10+ is missing, stop and inform the user to install Python 3.10+ first.
+- Copies the plugin bundle into `~/.gemini/config/plugins/computer-use` (`%USERPROFILE%\.gemini\config\plugins\computer-use` on Windows) and cleans up any legacy Python v1.x `.venv` files;
+- Installs the matching precompiled native binary (`bin/<platform>/computer-use[.exe]` from the bundle, or downloads it from GitHub Releases; falls back to `cargo build --release` only if offline and Rust is installed);
+- Clears macOS quarantine attributes, applies ad-hoc signature, and writes `mcp_config.json`.
 
 ### Step 3: Verify installation and OS permissions
-1. Confirm `plugin.json`, `mcp_config.json`, and `.python-bin` exist in the installed plugin directory, and note the installed `version`.
-2. Run the bundled permission check:
-   - **macOS / Linux**:
+1. Confirm `plugin.json`, `mcp_config.json`, and the native binary exist in the installed plugin directory, and note the installed `version`.
+2. Run the bundled native permission check:
+   - **macOS**:
      ```sh
      "$HOME/.gemini/config/plugins/computer-use/scripts/run-cli.sh" permissions
      ```
@@ -64,11 +73,11 @@ The installer automatically:
      ```powershell
      & "$env:USERPROFILE\.gemini\config\plugins\computer-use\scripts\run-cli.cmd" permissions
      ```
-3. Delete the temporary clone/extract directory if one was created in Step 1.
+3. Delete the temporary directory if one was created in Step 1.
 
 ### Step 4: Report to the user
 Summarize concisely:
-- Installed plugin version (e.g., `v1.1.0`) and resolved Python runtime;
+- Installed plugin version (e.g., `v2.0.0` Pure-Rust Zero-Dependency) and native binary path;
 - Desktop permission readiness (if macOS permissions are still off, guide the user to **System Settings → Privacy & Security → Screen Recording & Accessibility** and enable **Antigravity**);
 - Provide the direct management link `[computer-use](customization://computer-use)` (never `plugin://`).
 
@@ -77,5 +86,5 @@ Summarize concisely:
 ## Uninstalling
 - **Recommended**: Share `[computer-use](customization://computer-use)` so the user can disable or uninstall it from the Antigravity Customizations UI.
 - **CLI file cleanup**:
-  - macOS / Linux: `sh ./uninstall.sh --force-files`
+  - macOS: `sh ./uninstall.sh --force-files`
   - Windows: `powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -ForceFiles`

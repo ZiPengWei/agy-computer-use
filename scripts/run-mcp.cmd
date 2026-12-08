@@ -1,26 +1,23 @@
 @echo off
 setlocal
 set "PLUGIN_ROOT=%~dp0.."
-set "PYTHONPATH=%PLUGIN_ROOT%;%PYTHONPATH%"
-set "SAVED_PY="
-if exist "%PLUGIN_ROOT%\.python-bin" (
-  set /p SAVED_PY=<"%PLUGIN_ROOT%\.python-bin"
-)
-if defined COMPUTER_USE_PYTHON (
-  "%COMPUTER_USE_PYTHON%" -m computer_use.mcp_server
+set "COMPUTER_USE_ROOT=%PLUGIN_ROOT%"
+
+if defined COMPUTER_USE_BIN if exist "%COMPUTER_USE_BIN%" (
+  "%COMPUTER_USE_BIN%" mcp
   exit /b %ERRORLEVEL%
 )
-if defined SAVED_PY if exist "%SAVED_PY%" (
-  "%SAVED_PY%" -m computer_use.mcp_server
+if exist "%PLUGIN_ROOT%\bin\win32-x64\computer-use.exe" (
+  "%PLUGIN_ROOT%\bin\win32-x64\computer-use.exe" mcp
   exit /b %ERRORLEVEL%
 )
-if exist "%PLUGIN_ROOT%\.venv\Scripts\python.exe" (
-  "%PLUGIN_ROOT%\.venv\Scripts\python.exe" -m computer_use.mcp_server
+if exist "%PLUGIN_ROOT%\bin\computer-use.exe" (
+  "%PLUGIN_ROOT%\bin\computer-use.exe" mcp
   exit /b %ERRORLEVEL%
 )
-where py >nul 2>nul
-if %ERRORLEVEL%==0 (
-  py -3 -m computer_use.mcp_server
+if exist "%PLUGIN_ROOT%\target\release\computer-use.exe" (
+  "%PLUGIN_ROOT%\target\release\computer-use.exe" mcp
   exit /b %ERRORLEVEL%
 )
-python -m computer_use.mcp_server
+echo Error: Native computer-use.exe not found. Re-run install.ps1 or download computer-use-plugin.zip from GitHub Releases. 1>&2
+exit /b 1

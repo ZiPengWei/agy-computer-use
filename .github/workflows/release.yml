@@ -1,0 +1,154 @@
+name: Build & Release Native Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v2.0.0) when triggered manually'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & macOS targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build macOS arm64 & x86_64 release binaries
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+          mkdir -p out
+          cp target/aarch64-apple-darwin/release/computer-use out/computer-use-darwin-arm64
+          cp target/x86_64-apple-darwin/release/computer-use out/computer-use-darwin-x64
+          /usr/bin/codesign --force --sign - out/computer-use-darwin-arm64
+          /usr/bin/codesign --force --sign - out/computer-use-darwin-x64
+
+      - name: Smoke-test native macOS binary
+        run: |
+          ./out/computer-use-darwin-arm64 --version
+          ./out/computer-use-darwin-arm64 cli permissions
+
+      - name: Upload macOS binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-binaries
+          path: |
+            out/computer-use-darwin-arm64
+            out/computer-use-darwin-x64
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build static-CRT Windows x64 release binary
+        shell: pwsh
+        run: |
+          cargo build --release --target x86_64-pc-windows-msvc
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\computer-use.exe out\computer-use-win32-x64.exe
+
+      - name: Smoke-test native Windows binary
+        shell: pwsh
+        run: |
+          .\out\computer-use-win32-x64.exe --version
+          .\out\computer-use-win32-x64.exe cli permissions
+
+      - name: Upload Windows binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-binaries
+          path: out/computer-use-win32-x64.exe
+
+  package-and-release:
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download macOS binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-binaries
+          path: artifacts
+
+      - name: Download Windows binary
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-binaries
+          path: artifacts
+
+      - name: Assemble 3-platform plugin archive
+        run: |
+          mkdir -p bin/darwin-arm64 bin/darwin-x64 bin/win32-x64
+          cp artifacts/computer-use-darwin-arm64 bin/darwin-arm64/computer-use
+          cp artifacts/computer-use-darwin-x64 bin/darwin-x64/computer-use
+          cp artifacts/computer-use-win32-x64.exe bin/win32-x64/computer-use.exe
+          chmod +x bin/darwin-arm64/computer-use bin/darwin-x64/computer-use
+          sh package-release.sh
+          unzip -l dist/computer-use-plugin.zip
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
+        run: |
+          cat > release_notes.md <<'EOF'
+          ## Computer Use v2.0.0 — 100% 纯 Rust 零依赖原生引擎
+
+          ### 核心升级亮点
+          - **彻底告别 Python 环境**：单原生二进制直接运行，终端用户**无需安装 Python、Rust、`.venv` 或任何 `pip` 依赖**，下载解压双击即用。
+          - **三平台预编译全覆盖**：内置 `darwin-arm64`（Apple Silicon）、`darwin-x64`（Intel Mac）与 `win32-x64`（静态链接 CRT，无需 VC++ 运行库）。
+          - **免截图极速操控 & 系统离线 OCR**：保留并原生加速了 macOS `AXUIElement` / Windows 控件树检查、Apple `Vision.framework` / Windows WinRT `OcrEngine` 离线中英文 OCR、帧差去重、Set-of-Marks `[1][2]` 标注与纯 Rust ZNCC 图标模板匹配。
+          - **零抢占后台协同 & Z 轴跟随 HUD**：不劫持物理鼠标、不抢前台焦点、不污染剪贴板；支持多应用同时协同，每窗口独立 Z 轴精准叠加控制胶囊、边框与窗口内模拟 AI 光标，自动从截图中隐藏。
+          - **10 个 MCP 工具 + 内置 Rhai 脚本沙箱**：新增声明式多步 `desktop_batch`，并将 `desktop_exec` 升级为纯 Rust 内嵌持久化 Rhai 脚本引擎（支持多轮变量状态与多应用协同）。
+
+          ### 快速安装
+          - **一键包（推荐）**：下载下方 `computer-use-plugin.zip` 解压后：
+            - macOS：双击 `install-macos.command` 或运行 `./install.sh`
+            - Windows：双击 `install-windows.bat` 或运行 `.\install.ps1`
+          EOF
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" \
+              dist/computer-use-plugin.zip \
+              artifacts/computer-use-darwin-arm64 \
+              artifacts/computer-use-darwin-x64 \
+              artifacts/computer-use-win32-x64.exe \
+              --clobber
+            gh release edit "$TAG_NAME" --notes-file release_notes.md
+          else
+            gh release create "$TAG_NAME" \
+              dist/computer-use-plugin.zip \
+              artifacts/computer-use-darwin-arm64 \
+              artifacts/computer-use-darwin-x64 \
+              artifacts/computer-use-win32-x64.exe \
+              --title "Computer Use $TAG_NAME (Pure Rust Zero-Dependency)" \
+              --notes-file release_notes.md
+          fi
