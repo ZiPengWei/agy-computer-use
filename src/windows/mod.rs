@@ -701,11 +701,14 @@ pub fn post_move_in_window(
     mk_mods: usize,
     use_physical: bool,
 ) -> Result<(), String> {
-    if use_physical || window_id == 0 {
+    if use_physical {
         unsafe {
             SetCursorPos(gx.round() as i32, gy.round() as i32);
         }
         return Ok(());
+    }
+    if window_id == 0 {
+        return Err("No target application window resolved (window_id=0); specify 'app' so the physical mouse is never hijacked.".into());
     }
     let (_, _, mk) = wm_btn_msgs(button)?;
     let (th, cx, cy) = resolve_child_client_xy(window_id as HWND, gx, gy);
@@ -726,7 +729,7 @@ pub fn post_click_in_window(
     mk_mods: usize,
     use_physical: bool,
 ) -> Result<(), String> {
-    if use_physical || window_id == 0 {
+    if use_physical {
         let (dn, up) = phys_btn_flags(button)?;
         unsafe {
             SetCursorPos(gx.round() as i32, gy.round() as i32);
@@ -740,6 +743,9 @@ pub fn post_click_in_window(
             }
         }
         return Ok(());
+    }
+    if window_id == 0 {
+        return Err("No target application window resolved (window_id=0); specify 'app' so the physical mouse is never hijacked.".into());
     }
 
     let (dn_msg, up_msg, mk) = wm_btn_msgs(button)?;
@@ -773,13 +779,16 @@ pub fn post_mouse_down_up(
     mk_mods: usize,
     use_physical: bool,
 ) -> Result<(), String> {
-    if use_physical || window_id == 0 {
+    if use_physical {
         let (dn, up) = phys_btn_flags(button)?;
         unsafe {
             SetCursorPos(gx.round() as i32, gy.round() as i32);
             mouse_event(if down { dn } else { up }, 0, 0, 0, 0);
         }
         return Ok(());
+    }
+    if window_id == 0 {
+        return Err("No target application window resolved (window_id=0); specify 'app' so the physical mouse is never hijacked.".into());
     }
     let (dn_msg, up_msg, mk) = wm_btn_msgs(button)?;
     let (th, cx, cy) = resolve_child_client_xy(window_id as HWND, gx, gy);
@@ -802,8 +811,8 @@ pub fn post_scroll_in_window(
     horizontal: i32,
     mk_mods: usize,
     use_physical: bool,
-) {
-    if use_physical || window_id == 0 {
+) -> Result<(), String> {
+    if use_physical {
         unsafe {
             if clicks != 0 {
                 mouse_event(MOUSEEVENTF_WHEEL, 0, 0, (clicks * 120) as u32, 0);
@@ -812,7 +821,10 @@ pub fn post_scroll_in_window(
                 mouse_event(MOUSEEVENTF_HWHEEL, 0, 0, (horizontal * 120) as u32, 0);
             }
         }
-        return;
+        return Ok(());
+    }
+    if window_id == 0 {
+        return Err("No target application window resolved (window_id=0); specify 'app' so the physical mouse is never hijacked.".into());
     }
     let (th, _, _) = resolve_child_client_xy(window_id as HWND, gx, gy);
     let lp = make_lparam(gx.round() as i32, gy.round() as i32);
@@ -826,6 +838,7 @@ pub fn post_scroll_in_window(
             PostMessageW(th, WM_MOUSEHWHEEL, wp, lp);
         }
     }
+    Ok(())
 }
 
 pub fn post_key_hold(
@@ -835,8 +848,11 @@ pub fn post_key_hold(
     use_physical: bool,
 ) -> Result<(), String> {
     let vk = vk_for_name(key)?;
+    if !use_physical && window_id == 0 {
+        return Err("No target application window resolved (window_id=0); specify 'app' so the physical keyboard is never hijacked.".into());
+    }
     unsafe {
-        if use_physical || window_id == 0 {
+        if use_physical {
             keybd_event(vk, 0, if down { 0 } else { KEYEVENTF_KEYUP }, 0);
         } else {
             PostMessageW(
@@ -904,10 +920,13 @@ pub fn post_key_press(
     interval_ms: u64,
     use_physical: bool,
 ) -> Result<(), String> {
+    if !use_physical && window_id == 0 {
+        return Err("No target application window resolved (window_id=0); specify 'app' so the physical keyboard is never hijacked.".into());
+    }
     let vk = vk_for_name(key)?;
     for i in 0..presses.max(1) {
         unsafe {
-            if use_physical || window_id == 0 {
+            if use_physical {
                 keybd_event(vk, 0, 0, 0);
                 thread::sleep(Duration::from_millis(20));
                 keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
@@ -925,13 +944,16 @@ pub fn post_key_press(
 }
 
 pub fn post_hotkey(window_id: u64, keys: &[String], use_physical: bool) -> Result<(), String> {
+    if !use_physical && window_id == 0 {
+        return Err("No target application window resolved (window_id=0); specify 'app' so the physical keyboard is never hijacked.".into());
+    }
     let mut vks = Vec::with_capacity(keys.len());
     for k in keys {
         vks.push(vk_for_name(k)?);
     }
     unsafe {
         for &vk in &vks {
-            if use_physical || window_id == 0 {
+            if use_physical {
                 keybd_event(vk, 0, 0, 0);
             } else {
                 PostMessageW(window_id as HWND, WM_KEYDOWN, vk as WPARAM, 0);
@@ -939,7 +961,7 @@ pub fn post_hotkey(window_id: u64, keys: &[String], use_physical: bool) -> Resul
             thread::sleep(Duration::from_millis(15));
         }
         for &vk in vks.iter().rev() {
-            if use_physical || window_id == 0 {
+            if use_physical {
                 keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
             } else {
                 PostMessageW(window_id as HWND, WM_KEYUP, vk as WPARAM, 0);
@@ -988,12 +1010,15 @@ pub fn post_write_text(
     interval_ms: u64,
     use_physical: bool,
 ) -> Result<(), String> {
+    if !use_physical && window_id == 0 {
+        return Err("No target application window resolved (window_id=0); specify 'app' so the physical keyboard is never hijacked.".into());
+    }
     for ch in text.chars() {
         if ch == '\n' {
             post_key_press(window_id, "return", 1, 0, use_physical)?;
         } else if ch == '\t' {
             post_key_press(window_id, "tab", 1, 0, use_physical)?;
-        } else if !use_physical && window_id != 0 {
+        } else if !use_physical {
             let mut buf = [0u16; 2];
             for u in ch.encode_utf16(&mut buf).iter().copied() {
                 unsafe {

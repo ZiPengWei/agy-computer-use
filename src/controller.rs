@@ -36,6 +36,12 @@ pub struct ObserveResult {
     pub summary: String,
 }
 
+pub fn physical_mouse_allowed_by_env() -> bool {
+    std::env::var("COMPUTER_USE_ALLOW_PHYSICAL_MOUSE")
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        .unwrap_or(false)
+}
+
 // ---------------------------------------------------------------------------
 // Cross-platform OS bridge (macOS / Windows)
 // ---------------------------------------------------------------------------
@@ -138,8 +144,10 @@ mod plat {
         let (_, _, drag_ev, cg_btn) = ax::button_event_types(button)?;
         let ev_type = if dragging { drag_ev } else { 5u32 }; // kCGEventMouseMoved = 5
         let flags = ax::modifiers_to_cg_flags(modifiers);
-        if use_physical || pid == 0 {
+        if use_physical {
             ax::post_physical_mouse(ev_type, gx, gy, cg_btn, 0, flags);
+        } else if pid == 0 {
+            return Err("No target application window resolved (pid=0); specify 'app' so the physical mouse is never hijacked.".into());
         } else {
             ax::post_mouse_to_pid(pid, window_id, ev_type, gx, gy, cg_btn, 0, flags);
         }
@@ -162,7 +170,10 @@ mod plat {
         let count = clicks.max(1);
         let flags = ax::modifiers_to_cg_flags(modifiers);
 
-        if !use_physical && pid > 0 {
+        if !use_physical {
+            if pid == 0 {
+                return Err("No target application window resolved (pid=0); specify 'app' so the physical mouse is never hijacked.".into());
+            }
             if flags == 0 && ax::ax_click_in_window(pid, window_id, gx, gy, button, count, bounds) {
                 return Ok(());
             }
@@ -203,8 +214,10 @@ mod plat {
         let (down_ev, up_ev, _, cg_btn) = ax::button_event_types(button)?;
         let ev = if down { down_ev } else { up_ev };
         let flags = ax::modifiers_to_cg_flags(modifiers);
-        if use_physical || pid == 0 {
+        if use_physical {
             ax::post_physical_mouse(ev, gx, gy, cg_btn, 1, flags);
+        } else if pid == 0 {
+            return Err("No target application window resolved (pid=0); specify 'app' so the physical mouse is never hijacked.".into());
         } else {
             ax::post_mouse_to_pid(pid, window_id, ev, gx, gy, cg_btn, 1, flags);
         }
@@ -220,13 +233,16 @@ mod plat {
         horizontal: i32,
         modifiers: &[String],
         use_physical: bool,
-    ) {
+    ) -> Result<(), String> {
         let flags = ax::modifiers_to_cg_flags(modifiers);
-        if use_physical || pid == 0 {
+        if use_physical {
             ax::post_physical_scroll(clicks, horizontal, flags);
+        } else if pid == 0 {
+            return Err("No target application window resolved (pid=0); specify 'app' so the physical mouse is never hijacked.".into());
         } else {
             ax::post_scroll_to_pid(pid, window_id, gx, gy, clicks, horizontal, flags);
         }
+        Ok(())
     }
 
     pub fn post_key_hold(
@@ -247,11 +263,14 @@ mod plat {
         interval_ms: u64,
         use_physical: bool,
     ) -> Result<(), String> {
+        if !use_physical && pid == 0 {
+            return Err("No target application window resolved (pid=0); specify 'app' so the physical keyboard is never hijacked.".into());
+        }
         let code = ax::keycode_for_name(key)
             .ok_or_else(|| format!("Unsupported key name on macOS: {key}"))?;
         let flags = ax::modifier_flag_for_name(key).unwrap_or(0);
         for i in 0..presses.max(1) {
-            if use_physical || pid == 0 {
+            if use_physical {
                 ax::post_physical_key(code, true, flags, None);
                 thread::sleep(Duration::from_millis(18));
                 ax::post_physical_key(code, false, 0, None);
@@ -276,6 +295,9 @@ mod plat {
         if keys.is_empty() {
             return Ok(());
         }
+        if !use_physical && pid == 0 {
+            return Err("No target application window resolved (pid=0); specify 'app' so the physical keyboard is never hijacked.".into());
+        }
         let mut flags = 0u64;
         let mut non_mods: Vec<u16> = Vec::new();
         let mut mod_codes: Vec<u16> = Vec::new();
@@ -299,7 +321,7 @@ mod plat {
         };
 
         for &code in &target_codes {
-            if use_physical || pid == 0 {
+            if use_physical {
                 ax::post_physical_key(code, true, flags, None);
                 thread::sleep(Duration::from_millis(20));
                 ax::post_physical_key(code, false, flags, None);
@@ -320,6 +342,9 @@ mod plat {
         bounds: Option<Bounds>,
         use_physical: bool,
     ) -> Result<(), String> {
+        if !use_physical && pid == 0 {
+            return Err("No target application window resolved (pid=0); specify 'app' so the physical keyboard is never hijacked.".into());
+        }
         if !use_physical && pid > 0 {
             if ax::ax_insert_text_in_window(pid, window_id, text, bounds) {
                 return Ok(());
@@ -330,7 +355,7 @@ mod plat {
                 post_key_press(pid, window_id, "return", 1, 0, use_physical)?;
             } else if ch == '\t' {
                 post_key_press(pid, window_id, "tab", 1, 0, use_physical)?;
-            } else if use_physical || pid == 0 {
+            } else if use_physical {
                 ax::post_physical_key(0, true, 0, Some(ch));
                 thread::sleep(Duration::from_millis(12));
                 ax::post_physical_key(0, false, 0, Some(ch));
@@ -353,6 +378,9 @@ mod plat {
         bounds: Option<Bounds>,
         use_physical: bool,
     ) -> Result<(), String> {
+        if !use_physical && pid == 0 {
+            return Err("No target application window resolved (pid=0); specify 'app' so clipboard and keyboard are never hijacked.".into());
+        }
         if !use_physical && pid > 0 {
             if ax::ax_insert_text_in_window(pid, window_id, text, bounds) {
                 return Ok(());
@@ -516,7 +544,7 @@ mod plat {
         horizontal: i32,
         modifiers: &[String],
         use_physical: bool,
-    ) {
+    ) -> Result<(), String> {
         let mk_mods = windows::modifiers_to_mk_flags(modifiers);
         windows::post_scroll_in_window(window_id, gx, gy, clicks, horizontal, mk_mods, use_physical)
     }
@@ -569,6 +597,9 @@ mod plat {
         _bounds: Option<Bounds>,
         use_physical: bool,
     ) -> Result<(), String> {
+        if !use_physical && window_id == 0 {
+            return Err("No target application window resolved (window_id=0); specify 'app' so clipboard and keyboard are never hijacked.".into());
+        }
         if !use_physical && window_id > 0 {
             return windows::post_write_text(window_id, text, 0, false);
         }
@@ -668,7 +699,7 @@ impl DesktopController {
 
     pub fn set_use_physical_mouse(&self, enabled: bool) {
         if let Ok(mut st) = self.state.lock() {
-            st.use_physical_mouse = enabled;
+            st.use_physical_mouse = enabled && physical_mouse_allowed_by_env();
         }
     }
 
@@ -935,16 +966,37 @@ impl DesktopController {
         target.wait_text(query, timeout_sec, poll_sec, match_mode, fuzzy, use_ocr)
     }
 
-    // Whole-screen actions (resolve window under (x,y) or use physical if requested)
+    // Whole-screen actions (resolve window under (x,y); never hijack physical mouse by default)
     fn window_at_point(&self, gx: f64, gy: f64) -> Option<WindowInfo> {
         let wins = self.list_windows(true);
         wins.into_iter().find(|w| w.bounds.contains(gx, gy))
+    }
+
+    fn front_target_ids(&self) -> (u32, u64) {
+        let front = plat::active_app();
+        let wins = self.list_windows(true);
+        if front.pid > 0 {
+            if let Some(w) = wins.iter().find(|w| w.pid == front.pid) {
+                return (front.pid, w.window_id);
+            }
+            return (front.pid, 0);
+        }
+        wins.first().map(|w| (w.pid, w.window_id)).unwrap_or((0, 0))
     }
 
     pub fn move_to(&self, x: f64, y: f64, duration_sec: f64) -> Result<(), String> {
         self.check_failsafe()?;
         let (use_phys, smooth, _, _) = self.settings();
         let target_win = self.window_at_point(x, y);
+        if target_win.is_none() && !use_phys {
+            if let Ok(mut st) = self.state.lock() {
+                st.virtual_cursor = (x, y);
+            }
+            if self.hud.is_enabled() {
+                self.hud.cursor(x, y, false, None, Some("移动光标"), None, None, None);
+            }
+            return Ok(());
+        }
         let (pid, wid, bounds, owner) = match &target_win {
             Some(w) => (w.pid, w.window_id, Some(w.bounds), Some(w.owner.as_str())),
             None => (0, 0, None, None),
@@ -987,6 +1039,11 @@ impl DesktopController {
         self.check_failsafe()?;
         let (use_phys, smooth, _, _) = self.settings();
         let target_win = self.window_at_point(x, y);
+        if target_win.is_none() && !use_phys {
+            return Err(format!(
+                "No target application window found at ({x:.0}, {y:.0}); specify 'app' so the background virtual cursor never moves the physical mouse."
+            ));
+        }
         let (pid, wid, bounds, owner) = match &target_win {
             Some(w) => (w.pid, w.window_id, Some(w.bounds), Some(w.owner.as_str())),
             None => (0, 0, None, None),
@@ -1075,6 +1132,11 @@ impl DesktopController {
             .map(|s| s.virtual_cursor)
             .unwrap_or((x, y));
         let target_win = self.window_at_point(start.0, start.1).or_else(|| self.window_at_point(x, y));
+        if target_win.is_none() && !use_phys {
+            return Err(format!(
+                "No target application window found along drag to ({x:.0}, {y:.0}); specify 'app' so the background virtual cursor never moves the physical mouse."
+            ));
+        }
         let (pid, wid, bounds, owner) = match &target_win {
             Some(w) => (w.pid, w.window_id, Some(w.bounds), Some(w.owner.as_str())),
             None => (0, 0, None, None),
@@ -1125,15 +1187,22 @@ impl DesktopController {
         }
         self.check_failsafe()?;
         let (default_phys, _, _, _) = self.settings();
-        let use_phys = physical_override.unwrap_or(default_phys);
-        let restore_phys = if physical_override == Some(true) && !default_phys {
+        let use_phys = physical_override
+            .map(|b| b && physical_mouse_allowed_by_env())
+            .unwrap_or(default_phys);
+        let restore_phys = if use_phys && !default_phys {
             Some(plat::physical_position())
         } else {
             None
         };
 
-        let first_pt = strokes.iter().find_map(|s| s.first().copied()).unwrap_or((0.0, 0.0));
-        let target_win = self.window_at_point(first_pt.0, first_pt.1);
+        let target_win = strokes
+            .iter()
+            .flat_map(|s| s.iter())
+            .find_map(|&(x, y)| self.window_at_point(x, y));
+        if target_win.is_none() && !use_phys {
+            return Err("No target application window found at drawing coordinates; pass 'app' to desktop_draw so the background virtual cursor stays inside the target window without moving the physical mouse.".into());
+        }
         let (pid, wid, bounds, owner) = match &target_win {
             Some(w) => (w.pid, w.window_id, Some(w.bounds), Some(w.owner.as_str())),
             None => (0, 0, None, None),
@@ -1339,6 +1408,11 @@ impl DesktopController {
         let cur = self.state.lock().map(|s| s.virtual_cursor).unwrap_or((0.0, 0.0));
         let (gx, gy) = (x.unwrap_or(cur.0), y.unwrap_or(cur.1));
         let target_win = self.window_at_point(gx, gy);
+        if target_win.is_none() && !use_phys {
+            return Err(format!(
+                "No target application window found at ({gx:.0}, {gy:.0}); specify 'app' so scroll never hijacks the physical mouse."
+            ));
+        }
         let (pid, wid, bounds, owner) = match &target_win {
             Some(w) => (w.pid, w.window_id, Some(w.bounds), Some(w.owner.as_str())),
             None => (0, 0, None, None),
@@ -1358,8 +1432,7 @@ impl DesktopController {
             );
         }
         with_held_keys(pid, wid, modifiers, use_phys, || {
-            plat::post_scroll(pid, wid, gx, gy, clicks, horizontal, modifiers, use_phys);
-            Ok(())
+            plat::post_scroll(pid, wid, gx, gy, clicks, horizontal, modifiers, use_phys)
         })?;
         self.post_action_pause();
         Ok(())
@@ -1368,21 +1441,21 @@ impl DesktopController {
     pub fn key_down(&self, key: &str) -> Result<(), String> {
         self.check_failsafe()?;
         let (use_phys, _, _, _) = self.settings();
-        let front = plat::active_app();
-        plat::post_key_hold(front.pid, 0, key, true, use_phys)
+        let (pid, wid) = self.front_target_ids();
+        plat::post_key_hold(pid, wid, key, true, use_phys)
     }
 
     pub fn key_up(&self, key: &str) -> Result<(), String> {
         let (use_phys, _, _, _) = self.settings();
-        let front = plat::active_app();
-        plat::post_key_hold(front.pid, 0, key, false, use_phys)
+        let (pid, wid) = self.front_target_ids();
+        plat::post_key_hold(pid, wid, key, false, use_phys)
     }
 
     pub fn write(&self, text: &str, interval_ms: u64) -> Result<(), String> {
         self.check_failsafe()?;
         let (use_phys, _, _, _) = self.settings();
-        let front = plat::active_app();
-        plat::post_write_text(front.pid, 0, text, interval_ms, None, use_phys)?;
+        let (pid, wid) = self.front_target_ids();
+        plat::post_write_text(pid, wid, text, interval_ms, None, use_phys)?;
         self.post_action_pause();
         Ok(())
     }
@@ -1390,8 +1463,8 @@ impl DesktopController {
     pub fn paste_text(&self, text: &str) -> Result<(), String> {
         self.check_failsafe()?;
         let (use_phys, _, _, _) = self.settings();
-        let front = plat::active_app();
-        plat::post_paste_text(front.pid, 0, text, None, use_phys)?;
+        let (pid, wid) = self.front_target_ids();
+        plat::post_paste_text(pid, wid, text, None, use_phys)?;
         self.post_action_pause();
         Ok(())
     }
@@ -1399,8 +1472,8 @@ impl DesktopController {
     pub fn press(&self, key: &str, presses: u32, interval_ms: u64) -> Result<(), String> {
         self.check_failsafe()?;
         let (use_phys, _, _, _) = self.settings();
-        let front = plat::active_app();
-        plat::post_key_press(front.pid, 0, key, presses, interval_ms, use_phys)?;
+        let (pid, wid) = self.front_target_ids();
+        plat::post_key_press(pid, wid, key, presses, interval_ms, use_phys)?;
         self.post_action_pause();
         Ok(())
     }
@@ -1408,8 +1481,8 @@ impl DesktopController {
     pub fn hotkey(&self, keys: &[String]) -> Result<(), String> {
         self.check_failsafe()?;
         let (use_phys, _, _, _) = self.settings();
-        let front = plat::active_app();
-        plat::post_hotkey(front.pid, 0, keys, use_phys)?;
+        let (pid, wid) = self.front_target_ids();
+        plat::post_hotkey(pid, wid, keys, use_phys)?;
         self.post_action_pause();
         Ok(())
     }
@@ -2271,8 +2344,10 @@ impl AppTarget {
         self.desktop.check_failsafe()?;
         let _ = self.refresh();
         let (default_phys, _, _, _) = self.desktop.settings();
-        let use_phys = physical_override.unwrap_or(default_phys);
-        let restore_phys = if physical_override == Some(true) && !default_phys {
+        let use_phys = physical_override
+            .map(|b| b && physical_mouse_allowed_by_env())
+            .unwrap_or(default_phys);
+        let restore_phys = if use_phys && !default_phys {
             Some(plat::physical_position())
         } else {
             None
@@ -2361,8 +2436,7 @@ impl AppTarget {
             );
         }
         with_held_keys(self.pid, self.window_id, modifiers, use_phys, || {
-            plat::post_scroll(self.pid, self.window_id, gx, gy, clicks, horizontal, modifiers, use_phys);
-            Ok(())
+            plat::post_scroll(self.pid, self.window_id, gx, gy, clicks, horizontal, modifiers, use_phys)
         })?;
         self.desktop.post_action_pause();
         Ok(())

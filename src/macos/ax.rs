@@ -1283,8 +1283,10 @@ pub fn post_key_hold(
     } else {
         flags
     };
-    if use_physical || pid == 0 {
+    if use_physical {
         post_physical_key(code, down, eff_flags, None);
+    } else if pid == 0 {
+        return Err("No target application window resolved (pid=0); specify 'app' so the physical keyboard is never hijacked.".into());
     } else {
         post_key_to_pid(pid, code, down, eff_flags, None);
     }

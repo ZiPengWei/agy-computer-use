@@ -258,14 +258,13 @@ pub fn execute_batch(
                 let dur = val_f64(step, "duration", 0.35);
                 let button = val_str(step, "button").unwrap_or("left");
                 let modifiers = val_string_list(step, "modifiers");
-                let physical_override = step.get("physical_mouse").and_then(Value::as_bool);
                 if let Some(name) = step_app {
                     let mut target = get_or_open_target(name, &mut app_cache, false, true)?;
-                    let n = target.draw_strokes(&strokes, dur, button, &modifiers, physical_override)?;
+                    let n = target.draw_strokes(&strokes, dur, button, &modifiers, None)?;
                     app_cache.insert(name.to_string(), target);
                     logs.push(format!("[#{idx}] draw({name}, shape={shape}, strokes={}, samples={n})", strokes.len()));
                 } else {
-                    let n = ctrl.draw_strokes(&strokes, dur, button, &modifiers, physical_override)?;
+                    let n = ctrl.draw_strokes(&strokes, dur, button, &modifiers, None)?;
                     logs.push(format!("[#{idx}] draw(screen, shape={shape}, strokes={}, samples={n})", strokes.len()));
                 }
             }

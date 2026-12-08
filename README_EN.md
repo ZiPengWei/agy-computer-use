@@ -3,7 +3,7 @@
   <h1>Computer Use</h1>
   <p><strong>Cross-Platform Pure-Rust Zero-Dependency Desktop Control Plugin for Antigravity</strong></p>
   <p>No Python · No Rust Required · No Browser Sandbox · Zero External API Keys · Native macOS &amp; Windows</p>
-  <p>v2.2.0 | Pure Rust Native Binary | MIT License | Antigravity 2.0+ | macOS (arm64/x64) &amp; Windows (x64)</p>
+  <p>v2.2.1 | Pure Rust Native Binary | MIT License | Antigravity 2.0+ | macOS (arm64/x64) &amp; Windows (x64)</p>
   <p><a href="README.md">简体中文</a> | <strong>English</strong></p>
   <p>
     <a href="#option-1-one-prompt-agent-auto-install-recommended">Agent Auto-Install</a> |

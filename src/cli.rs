@@ -27,7 +27,7 @@ fn has_flag(args: &[String], flag: &str) -> bool {
 pub fn run_cli(args: &[String]) -> Result<(), String> {
     if args.is_empty() || has_flag(args, "-h") || has_flag(args, "--help") {
         println!(
-            "computer-use cli v2.2.0\n\nSubcommands:\n  \
+            "computer-use cli v2.2.1\n\nSubcommands:\n  \
              permissions [--request]\n  \
              windows [--all]\n  \
              inspect --app <NAME> [--max N] [--static] [--ocr]\n  \
@@ -52,7 +52,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             let front = ctrl.active_app();
             let out = json!({
                 "platform": current_platform_name(),
-                "version": "2.2.0",
+                "version": "2.2.1",
                 "permissions": perms,
                 "screen_size": { "width": sw, "height": sh },
                 "active_app": front
@@ -170,7 +170,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
 }
 
 fn run_live_verify() -> Result<(), String> {
-    println!("=== computer-use v2.2.0 Pure-Rust Live Desktop Verification ===");
+    println!("=== computer-use v2.2.1 Pure-Rust Live Desktop Verification ===");
     let _ = stop_hud_daemon();
     let log_file = hud_log_path();
     if log_file.exists() {
@@ -357,6 +357,7 @@ fn run_live_verify() -> Result<(), String> {
     if rect_s[0].len() != 5 || circ_s[0].len() != 37 || arr_s.len() != 2 || curve_s.len() < 20 {
         return Err("Shape/curve stroke generator vertex counts unexpected".into());
     }
+    let p_before = ctrl.physical_position();
     let stroke_samples = calc.draw_strokes(
         &[vec![(40.0, 55.0), (120.0, 55.0), (120.0, 85.0)]],
         0.16,
@@ -364,11 +365,37 @@ fn run_live_verify() -> Result<(), String> {
         &["shift".to_string()],
         None,
     )?;
+    let p_after = ctrl.physical_position();
     if stroke_samples < 4 {
         return Err(format!("Expected >=4 draw_strokes drag samples, got {stroke_samples}"));
     }
+    if p_before != p_after {
+        return Err(format!(
+            "Physical cursor moved during draw_strokes! before=({},{}) after=({},{})",
+            p_before.x, p_before.y, p_after.x, p_after.y
+        ));
+    }
+    // Verify hard zero-physical-mouse lock: set_use_physical_mouse(true) & physical_override=Some(true) must remain blocked without env opt-in, and pid=0 must error instead of falling back to physical mouse
+    ctrl.set_use_physical_mouse(true);
+    let blocked_res = ctrl.draw_strokes(
+        &[vec![(-99999.0, -99999.0), (-99950.0, -99950.0)]],
+        0.08,
+        "left",
+        &[],
+        Some(true),
+    );
+    if blocked_res.is_ok() {
+        return Err("Zero-physical-mouse hard lock failed: out-of-window physical_override=Some(true) unexpectedly succeeded".into());
+    }
+    let p_after_lock = ctrl.physical_position();
+    if p_after_lock != p_after {
+        return Err(format!(
+            "Physical cursor moved during blocked draw_strokes! before=({},{}) after=({},{})",
+            p_after.x, p_after.y, p_after_lock.x, p_after_lock.y
+        ));
+    }
     println!(
-        "[PASS] Canvas & Whiteboard suite: grid_diff={grid_diff:.3}%, shapes(rect=5,circle=37,arrow=2,curve={}), live shift+stroke samples={stroke_samples}",
+        "[PASS] Canvas & Whiteboard suite + zero-physical-mouse lock: grid_diff={grid_diff:.3}%, shapes(rect=5,circle=37,arrow=2,curve={}), live shift+stroke samples={stroke_samples}, phys_delta=(0,0)",
         curve_s.len()
     );
 

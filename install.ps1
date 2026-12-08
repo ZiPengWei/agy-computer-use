@@ -10,11 +10,20 @@ $Plat = "win32-x64"
 $BinDir = Join-Path $TargetDir "bin\$Plat"
 $TargetBin = Join-Path $BinDir "computer-use.exe"
 
-# Stop running HUD daemon before replacing executable
+# Stop running HUD daemon, legacy v1.x Python MCP/service processes, and older native binaries
 $ExistingCli = Join-Path $TargetDir "scripts\run-cli.cmd"
 if (Test-Path $ExistingCli) {
     try { & $ExistingCli stop-hud *> $null } catch {}
 }
+try {
+    $staleProcs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        ($_.CommandLine -match 'computer_use\.(mcp_server|desktop_service)') -or
+        ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($TargetDir, [System.StringComparison]::OrdinalIgnoreCase))
+    }
+    foreach ($p in $staleProcs) {
+        try { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } catch {}
+    }
+} catch {}
 
 New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir "assets") | Out-Null
@@ -104,5 +113,5 @@ foreach ($legacy in @($OldPluginDir, $OldSkillDir)) {
     }
 }
 
-Write-Host "Installed Antigravity plugin (Pure Rust v2.2.0, zero Python required) to: $TargetDir"
+Write-Host "Installed Antigravity plugin (Pure Rust v2.2.1, zero Python required) to: $TargetDir"
 Write-Host "Native binary: $TargetBin"

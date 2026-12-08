@@ -18,9 +18,16 @@ case "$ARCH" in
     ;;
 esac
 
-# Gracefully stop any running HUD daemon before replacing binaries
+# Gracefully stop any running HUD daemon, legacy v1.x Python MCP/service daemons,
+# and older native MCP child processes so the host client respawns the fresh binary.
 if [ -x "$TARGET_DIR/scripts/run-cli.sh" ]; then
   "$TARGET_DIR/scripts/run-cli.sh" stop-hud >/dev/null 2>&1 || true
+fi
+if command -v pkill >/dev/null 2>&1; then
+  pkill -TERM -f "computer_use\\.mcp_server" 2>/dev/null || true
+  pkill -TERM -f "computer_use\\.desktop_service" 2>/dev/null || true
+  pkill -TERM -f "$TARGET_DIR/bin/.*/computer-use mcp" 2>/dev/null || true
+  pkill -TERM -f "$TARGET_DIR/bin/.*/computer-use hud" 2>/dev/null || true
 fi
 
 mkdir -p "$TARGET_DIR" "$TARGET_DIR/assets" "$TARGET_DIR/bin/$PLAT"
@@ -106,5 +113,5 @@ for legacy in "$OLD_PLUGIN_DIR" "$OLD_SKILL_DIR" "$OLD_SKILL_DIR_2"; do
   fi
 done
 
-printf '%s\n' "Installed Antigravity plugin (Pure Rust v2.2.0, zero Python required) to: $TARGET_DIR"
+printf '%s\n' "Installed Antigravity plugin (Pure Rust v2.2.1, zero Python required) to: $TARGET_DIR"
 printf '%s\n' "Native binary: $TARGET_BIN"

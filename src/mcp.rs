@@ -153,11 +153,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "desktop_draw",
-            "description": "Draw geometric shapes, smooth freehand curves, polylines, arrows, or modifier-constrained bounding-box drags (e.g. Shift+drag square/circle, Space+drag canvas pan) on a design canvas, whiteboard, or image editor using logical coordinates.",
+            "description": "Draw geometric shapes, smooth freehand curves, polylines, arrows, or modifier-constrained bounding-box drags (e.g. Shift+drag square/circle, Space+drag canvas pan) on a design canvas, whiteboard, or image editor using logical coordinates. Draws strictly via background window events and in-window virtual cursor without moving the user's physical mouse.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "app": { "type": "string", "description": "Target app name / window title (coordinates are window-local logical px). Omit to draw in screen logical coordinates." },
+                    "app": { "type": "string", "description": "Target app name / window title (coordinates are window-local logical px). Recommended so background events target the window directly without touching the physical mouse." },
                     "shape": {
                         "type": "string",
                         "enum": ["path", "line", "rect", "rounded_rect", "circle", "ellipse", "arrow", "drag_box"],
@@ -189,7 +189,6 @@ fn tool_definitions() -> Value {
                     },
                     "duration": { "type": "number", "description": "Total stroke duration in seconds (default 0.35)." },
                     "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default 'left')." },
-                    "physical_mouse": { "type": "boolean", "description": "Optional override: set true when a WebGL/custom paint canvas requires real foreground HID drag during the stroke (physical cursor auto-restores afterward)." },
                     "show_hud": { "type": "boolean", "description": "Show Z-ordered HUD overlay and simulated cursor trail during drawing (default true)." }
                 }
             }
@@ -552,7 +551,6 @@ impl McpState {
                             .collect()
                     })
                     .unwrap_or_default();
-                let physical_override = args.get("physical_mouse").and_then(Value::as_bool);
                 let show_hud = args
                     .get("show_hud")
                     .and_then(Value::as_bool)
@@ -562,10 +560,10 @@ impl McpState {
                 let app_opt = args.get("app").and_then(Value::as_str).filter(|s| !s.is_empty());
                 let (samples, target_label) = if let Some(app_name) = app_opt {
                     let mut target = self.action_ctrl.app(app_name, false, true)?;
-                    let n = target.draw_strokes(&strokes, duration, button, &modifiers, physical_override)?;
+                    let n = target.draw_strokes(&strokes, duration, button, &modifiers, None)?;
                     (n, target.owner)
                 } else {
-                    let n = self.action_ctrl.draw_strokes(&strokes, duration, button, &modifiers, physical_override)?;
+                    let n = self.action_ctrl.draw_strokes(&strokes, duration, button, &modifiers, None)?;
                     (n, "screen".to_string())
                 };
                 let payload = json!({
@@ -705,7 +703,7 @@ pub fn run_mcp_server() -> Result<(), String> {
                         },
                         "serverInfo": {
                             "name": "computer-use",
-                            "version": "2.2.0"
+                            "version": "2.2.1"
                         }
                     }
                 })

@@ -1,6 +1,6 @@
 [package]
 name = "computer-use"
-version = "2.2.0"
+version = "2.2.1"
 edition = "2021"
 description = "Cross-platform zero-dependency native Rust desktop Computer Use MCP engine, Z-ordered HUD, and CLI for Antigravity"
 license = "MIT"
