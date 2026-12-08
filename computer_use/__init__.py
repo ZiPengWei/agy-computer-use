@@ -15,6 +15,8 @@ _EXPORT_MAP: dict[str, tuple[str, str]] = {
     "MacOSDesktop": (".macos_desktop", "MacOSDesktop"),
     "check_permissions": (".macos_desktop", "check_permissions"),
     "WindowsDesktop": (".windows_desktop", "WindowsDesktop"),
+    "HudClient": (".hud", "HudClient"),
+    "stop_hud_daemon": (".hud", "stop_hud_daemon"),
     "DesktopService": (".desktop_service", "DesktopService"),
     "DesktopSession": (".desktop_service", "DesktopSession"),
     "DesktopSessionManager": (".desktop_service", "DesktopSessionManager"),

@@ -3,7 +3,7 @@
   <h1>Computer Use</h1>
   <p><strong>Antigravity（反重力）跨平台本机真实桌面直控插件</strong></p>
   <p>无 Web 页面 · 无浏览器沙盒隔离 · 零外部 API 依赖 · 原生支持 macOS 与 Windows</p>
-  <p>v1.1.0 | MIT License | Antigravity 2.0+ | Python &gt;= 3.10 | macOS / Windows</p>
+  <p>v1.2.0 | MIT License | Antigravity 2.0+ | Python &gt;= 3.10 | macOS / Windows</p>
   <p><strong>简体中文</strong> | <a href="README_EN.md">English</a></p>
   <p>
     <a href="#方式一发给-agent-一句话自动安装推荐">Agent 一键安装</a> |
@@ -97,6 +97,8 @@
 | `desktop_close_session` | 关闭并清理指定的持久桌面会话 |
 
 ### 关键特性
+- **实时应用控制标识（类桌面级 HUD）**：操控任意应用时，自动识别目标窗口并在其外沿绘制柔和发光高亮边框，同时在应用左上角悬浮展示 `● 正在控制 · <应用名>` 胶囊徽标与实时动作提示（支持多显示器跟随、点击穿透、不抢焦点，且闲置自动淡出）。
+- **60 FPS 平滑模拟鼠标与点击反馈**：默认采用自然微弧与缓动算法平滑滑行（告别瞬间瞬移），并叠加清晰可见的模拟 AI 指针、`AI` 标签、渐变移动拖尾与左键/双击/右键扩散波纹；悬浮层通过系统级隔离（macOS `NSWindowSharingNone` / Windows `WDA_EXCLUDEFROMCAPTURE`）完全不进入 AI 截屏画面。如需极速模式或静音界面，可通过 `desktop.set_hud(False)`、`desktop.SMOOTH_MOVE = False` 或 `duration=0` 随时调整。
 - **跨平台原生实现**：macOS 基于 `Quartz` / `AppKit` / `Pillow`（自动适配 Retina 缩放比映射逻辑坐标）；Windows 基于 Win32 `ctypes.windll.user32`（DPI 感知）+ `PIL.ImageGrab` + `SendInput` Unicode 输入。
 - **跨轮持久上下文**：同一 `session_id` 在多次工具调用之间保留 Python 全局变量与真实桌面状态，形成「截屏观察 → 执行动作 → 再次截屏核验」的完整闭环。
 - **中英文与长文本友好**：内置 `desktop.paste_text("中文内容")`（macOS 自动 `Cmd+V`，Windows 自动 `Ctrl+V`）与 Unicode 直输。

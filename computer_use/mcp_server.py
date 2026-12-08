@@ -35,7 +35,7 @@ SCREENSHOT_ROOT = PLUGIN_ROOT / "output" / "screenshots"
 
 mcp = FastMCP("computer-use")
 _session_manager = DesktopSessionManager(exec_timeout=60.0, session_ttl=3600.0)
-_desktop = create_desktop(failsafe=True, pause=0.05)
+_desktop = create_desktop(failsafe=True, pause=0.05, show_hud=False)
 
 
 def _save_png_bytes(session_id: str, turn: int, idx: int, png_bytes: bytes) -> str:
@@ -131,6 +131,9 @@ async def desktop_exec(
     Variables persist across calls in `globals()` for the same `session_id`.
     Available objects: `pyautogui`, `desktop`, `time`, `os`, `subprocess`,
     `json`, `Path`, `Image`, `log(value)`, and `display(PIL_image)`.
+    The live app-control badge and 60 FPS smooth simulated mouse cursor are
+    enabled automatically (excluded from screenshots); toggle with
+    `desktop.set_hud(False)` or `desktop.SMOOTH_MOVE = False` / `duration=0`.
     Keep `pyautogui.FAILSAFE = True` enabled.
     """
     result = await _session_manager.execute(session_id, code)

@@ -32,6 +32,7 @@ from urllib.parse import unquote, urlparse
 
 from PIL import Image
 
+from .hud import stop_hud_daemon
 from .platform_desktop import (
     PyAutoGUICompat,
     check_platform_permissions,
@@ -134,6 +135,9 @@ class DesktopSessionManager:
             self._reaper_task = None
         async with self._sessions_lock:
             for session in self._sessions.values():
+                with contextlib.suppress(Exception):
+                    if hasattr(session.desktop, "clear_hud"):
+                        session.desktop.clear_hud()
                 session.namespace.clear()
             self._sessions.clear()
 
@@ -189,6 +193,9 @@ class DesktopSessionManager:
         if session is None:
             return False
         async with session.lock:
+            with contextlib.suppress(Exception):
+                if hasattr(session.desktop, "clear_hud"):
+                    session.desktop.clear_hud()
             session.namespace.clear()
         return True
 
@@ -390,7 +397,7 @@ class DesktopService:
 
             if method == "GET" and path == "/health":
                 sessions = await self.manager.list_sessions()
-                desktop = create_desktop()
+                desktop = create_desktop(show_hud=False)
                 w, h = desktop.size()
                 await self._write_json(
                     writer,
@@ -572,6 +579,9 @@ def stop_daemon(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> bool:
             pass
         with contextlib.suppress(OSError):
             RUNTIME_STATE_PATH.unlink()
+
+    with contextlib.suppress(Exception):
+        stop_hud_daemon()
 
     return stopped
 

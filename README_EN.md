@@ -3,7 +3,7 @@
   <h1>Computer Use</h1>
   <p><strong>Cross-Platform Native Desktop Control Plugin for Antigravity</strong></p>
   <p>No Web UI · No Browser Sandbox Isolation · Zero External API Keys · Native macOS &amp; Windows</p>
-  <p>v1.1.0 | MIT License | Antigravity 2.0+ | Python &gt;= 3.10 | macOS / Windows</p>
+  <p>v1.2.0 | MIT License | Antigravity 2.0+ | Python &gt;= 3.10 | macOS / Windows</p>
   <p><a href="README.md">简体中文</a> | <strong>English</strong></p>
   <p>
     <a href="#option-1-one-prompt-agent-auto-install-recommended">Agent Auto-Install</a> |
@@ -97,6 +97,8 @@ When enabled, the plugin exposes the `computer-use` skill and the local Stdio MC
 | `desktop_close_session` | Clear and close a persistent desktop session |
 
 ### Key Highlights
+- **Live Target App Control Badge**: Automatically detects which application window is being controlled, highlighting it with a soft glowing border and anchoring a top-left floating pill badge (`● 正在控制 · <App>`) with live action status across multi-monitor setups (click-through, non-focus-stealing, auto-fades when idle).
+- **60 FPS Smooth Simulated AI Cursor**: Smooth cubic-eased mouse glide with subtle natural arc, visible simulated AI pointer + `AI` tag, fading comet trail, and expanding click / double-click / right-click ripples. Excluded from AI screenshots via OS capture isolation (`NSWindowSharingNone` on macOS, `WDA_EXCLUDEFROMCAPTURE` on Windows). Toggle anytime via `desktop.set_hud(False)`, `desktop.SMOOTH_MOVE = False`, or `duration=0`.
 - **Native Cross-Platform Backends**: macOS uses native `Quartz` / `AppKit` / `Pillow` with automatic Retina logical coordinate mapping; Windows uses native Win32 `ctypes.windll.user32` (DPI-aware), `PIL.ImageGrab`, and Unicode `SendInput`.
 - **Persistent Multi-Turn State**: Preserves Python `globals()` and live desktop state across tool calls (`screenshot → act → screenshot to verify`).
 - **Unicode & Clipboard Helpers**: Built-in `desktop.paste_text(...)` (`Cmd+V` on macOS, `Ctrl+V` on Windows) plus direct Unicode typing.

@@ -29,16 +29,32 @@ def check_platform_permissions(*, prompt: bool = False) -> dict[str, bool]:
     return {"screen_recording": True, "accessibility": True}
 
 
-def create_desktop(*, failsafe: bool = True, pause: float = 0.05) -> Any:
+def create_desktop(
+    *,
+    failsafe: bool = True,
+    pause: float = 0.05,
+    show_hud: bool = True,
+    smooth_move: bool = True,
+) -> Any:
     """Instantiate the native desktop controller for the current OS."""
     if sys.platform == "darwin":
         from .macos_desktop import MacOSDesktop
 
-        return MacOSDesktop(failsafe=failsafe, pause=pause)
+        return MacOSDesktop(
+            failsafe=failsafe,
+            pause=pause,
+            show_hud=show_hud,
+            smooth_move=smooth_move,
+        )
     if sys.platform == "win32":
         from .windows_desktop import WindowsDesktop
 
-        return WindowsDesktop(failsafe=failsafe, pause=pause)
+        return WindowsDesktop(
+            failsafe=failsafe,
+            pause=pause,
+            show_hud=show_hud,
+            smooth_move=smooth_move,
+        )
     raise RuntimeError(
         f"Unsupported OS platform {sys.platform!r}: native controller supports macOS and Windows."
     )

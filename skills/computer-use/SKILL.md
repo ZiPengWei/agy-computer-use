@@ -6,7 +6,7 @@ description: >-
 
 # Computer Use（跨平台本机桌面直控插件）
 
-本插件直接在用户的真实电脑桌面会话中运行（支持 **macOS** 与 **Windows**；持久会话、跨轮保留 Python 变量、高分屏 DPI / Retina 逻辑坐标自动换算、左上角 `(0, 0)` Fail-Safe 急停保护）。
+本插件直接在用户的真实电脑桌面会话中运行（支持 **macOS** 与 **Windows**；持久会话、跨轮保留 Python 变量、目标应用左上角实时控制标识与 60 FPS 平滑模拟鼠标轨迹、高分屏 DPI / Retina 逻辑坐标自动换算、左上角 `(0, 0)` Fail-Safe 急停保护）。
 
 ## 优先调用方式：插件内置 MCP 工具（`computer-use`）
 
@@ -20,7 +20,8 @@ description: >-
    列出当前屏幕上全部可见窗口的 `{owner, title, bounds: {x, y, width, height}, pid}` 与前台应用。
 4. **`desktop_exec(code, session_id="desktop")`**  
    在持久命名空间中直接执行 Python 代码（支持同步代码与顶层 `await`），返回日志与所有 `display(PIL_image)` 截图：
-   - 预置对象：`pyautogui`（`size`, `position`, `screenshot`, `moveTo`, `moveRel`, `click`, `doubleClick`, `rightClick`, `dragTo`, `scroll`, `press`, `hotkey`, `write`）、`desktop`（`list_windows`, `active_app`, `open_app`, `activate_app`, `quit_app`, `paste_text`, `run_shell`, `check_permissions`；macOS 额外支持 `run_applescript`）、`log(*values)`、`display(PIL_image)`、`time`、`os`、`subprocess`、`json`、`Path`、`Image`。
+   - 预置对象：`pyautogui`（`size`, `position`, `screenshot`, `moveTo`, `moveRel`, `click`, `doubleClick`, `rightClick`, `dragTo`, `scroll`, `press`, `hotkey`, `write`）、`desktop`（`list_windows`, `active_app`, `open_app`, `activate_app`, `quit_app`, `paste_text`, `set_hud`, `clear_hud`, `set_target_app`, `run_shell`, `check_permissions`；macOS 额外支持 `run_applescript`）、`log(*values)`、`display(PIL_image)`、`time`、`os`、`subprocess`、`json`、`Path`、`Image`。
+   - **实时可视化控制反馈（默认开启）**：操控期间自动在目标应用窗口外沿绘制柔和发光高亮框，并在应用左上角悬浮显示 `● 正在控制 · <应用名>` 胶囊标识与当前动作；鼠标默认以 60 FPS 缓动轨迹平滑滑行并伴随模拟 AI 光标、渐变拖尾与点击波纹。悬浮层点击穿透、不抢占焦点，且对 AI 截屏自动隐藏（macOS `NSWindowSharingNone` / Windows `WDA_EXCLUDEFROMCAPTURE`）。需要关闭或加速时可调用 `desktop.set_hud(False)`、`desktop.SMOOTH_MOVE = False` 或传 `duration=0`。
    - **标准闭环**：先用 `desktop_screenshot()` 或 `display(pyautogui.screenshot())` 看清界面与坐标 → 再执行一小步点击/输入 → 再次截图复核实际结果。
 5. **`desktop_close_session(session_id="desktop")`**  
    任务结束后清理持久会话变量。
