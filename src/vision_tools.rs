@@ -478,6 +478,44 @@ pub fn generate_shape_strokes(
     shape: &str,
     params: &serde_json::Value,
 ) -> Result<Vec<Vec<(f64, f64)>>, String> {
+    if let Some(items) = params
+        .get("items")
+        .or_else(|| params.get("strokes"))
+        .and_then(serde_json::Value::as_array)
+    {
+        if !items.is_empty() {
+            let mut all_strokes: Vec<Vec<(f64, f64)>> = Vec::new();
+            let default_closed = params
+                .get("closed")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let default_smooth = params
+                .get("smooth_curve")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            for item in items {
+                if item.is_array() {
+                    let wrapped = serde_json::json!({
+                        "points": item,
+                        "closed": default_closed,
+                        "smooth_curve": default_smooth,
+                    });
+                    let mut sub = generate_shape_strokes("path", &wrapped)?;
+                    all_strokes.append(&mut sub);
+                } else if item.is_object() {
+                    let sub_shape = item
+                        .get("shape")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("path");
+                    let mut sub = generate_shape_strokes(sub_shape, item)?;
+                    all_strokes.append(&mut sub);
+                }
+            }
+            if !all_strokes.is_empty() {
+                return Ok(all_strokes);
+            }
+        }
+    }
     let kind = shape.trim().to_lowercase();
     match kind.as_str() {
         "path" | "polyline" => {

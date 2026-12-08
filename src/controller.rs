@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -8,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::hud_client::{read_hud_pid, HudClient};
 use crate::types::{
-    ActiveApp, Bounds, IconMatch, OcrLine, Permissions, Point, ShellOutput, TextMatch, UiElement,
-    WindowInfo,
+    ActiveApp, Bounds, FileDialogResult, IconMatch, MenuItemInfo, OcrLine, Permissions, Point,
+    ShellOutput, TextMatch, UiElement, WindowInfo,
 };
 use crate::vision_tools::{
     compute_frame_diff, draw_set_of_marks, find_icon_template, format_elements_table,
@@ -83,6 +85,41 @@ mod plat {
         macos::activate_app(app_name)
     }
 
+    pub fn activate_window(pid: u32, window_id: u64, bounds: Option<Bounds>) -> bool {
+        ax::activate_pid_window(pid, window_id, bounds)
+    }
+
+    pub fn list_menus(pid: u32, _window_id: u64) -> Result<Vec<MenuItemInfo>, String> {
+        ax::ax_list_menus(pid)
+    }
+
+    pub fn click_menu(pid: u32, _window_id: u64, menu_path: &[String]) -> Result<String, String> {
+        ax::ax_click_menu(pid, menu_path)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn drive_file_dialog(
+        pid: u32,
+        window_id: u64,
+        target_dir: &str,
+        basenames: &[String],
+        select_folder: bool,
+        save_as: &str,
+        confirm: bool,
+        confirm_label: Option<&str>,
+    ) -> Result<FileDialogResult, String> {
+        ax::ax_drive_file_dialog(
+            pid,
+            window_id,
+            target_dir,
+            basenames,
+            select_folder,
+            save_as,
+            confirm,
+            confirm_label,
+        )
+    }
+
     pub fn quit_app(app_name: &str) -> Result<String, String> {
         macos::quit_app(app_name)
     }
@@ -131,9 +168,15 @@ mod plat {
         ax::ax_scan_window_elements(pid, window_id, bounds, max_elements, include_static_text)
     }
 
+    pub fn pid_has_window_at(pid: u32, gx: f64, gy: f64) -> bool {
+        ax::pid_has_window_at(pid, gx, gy)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn post_move(
         pid: u32,
         window_id: u64,
+        bounds: Option<Bounds>,
         gx: f64,
         gy: f64,
         dragging: bool,
@@ -144,12 +187,13 @@ mod plat {
         let (_, _, drag_ev, cg_btn) = ax::button_event_types(button)?;
         let ev_type = if dragging { drag_ev } else { 5u32 }; // kCGEventMouseMoved = 5
         let flags = ax::modifiers_to_cg_flags(modifiers);
+        let click_state = if dragging { 1 } else { 0 };
         if use_physical {
-            ax::post_physical_mouse(ev_type, gx, gy, cg_btn, 0, flags);
+            ax::post_physical_mouse(ev_type, gx, gy, cg_btn, click_state, flags);
         } else if pid == 0 {
             return Err("No target application window resolved (pid=0); specify 'app' so the physical mouse is never hijacked.".into());
         } else {
-            ax::post_mouse_to_pid(pid, window_id, ev_type, gx, gy, cg_btn, 0, flags);
+            ax::post_mouse_to_pid(pid, window_id, bounds, ev_type, gx, gy, cg_btn, click_state, flags);
         }
         Ok(())
     }
@@ -177,11 +221,13 @@ mod plat {
             if flags == 0 && ax::ax_click_in_window(pid, window_id, gx, gy, button, count, bounds) {
                 return Ok(());
             }
+            ax::post_mouse_to_pid(pid, window_id, bounds, 5, gx, gy, cg_btn, 0, flags);
+            thread::sleep(Duration::from_millis(5));
             for i in 0..count {
                 let state = (i + 1) as i64;
-                ax::post_mouse_to_pid(pid, window_id, down_ev, gx, gy, cg_btn, state, flags);
-                thread::sleep(Duration::from_millis(22));
-                ax::post_mouse_to_pid(pid, window_id, up_ev, gx, gy, cg_btn, state, flags);
+                ax::post_mouse_to_pid(pid, window_id, bounds, down_ev, gx, gy, cg_btn, state, flags);
+                thread::sleep(Duration::from_millis(16));
+                ax::post_mouse_to_pid(pid, window_id, bounds, up_ev, gx, gy, cg_btn, state, flags);
                 if i + 1 < count {
                     thread::sleep(Duration::from_millis(interval_ms));
                 }
@@ -201,9 +247,11 @@ mod plat {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn post_mouse_down_up(
         pid: u32,
         window_id: u64,
+        bounds: Option<Bounds>,
         gx: f64,
         gy: f64,
         button: &str,
@@ -219,14 +267,16 @@ mod plat {
         } else if pid == 0 {
             return Err("No target application window resolved (pid=0); specify 'app' so the physical mouse is never hijacked.".into());
         } else {
-            ax::post_mouse_to_pid(pid, window_id, ev, gx, gy, cg_btn, 1, flags);
+            ax::post_mouse_to_pid(pid, window_id, bounds, ev, gx, gy, cg_btn, 1, flags);
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn post_scroll(
         pid: u32,
         window_id: u64,
+        bounds: Option<Bounds>,
         gx: f64,
         gy: f64,
         clicks: i32,
@@ -240,7 +290,7 @@ mod plat {
         } else if pid == 0 {
             return Err("No target application window resolved (pid=0); specify 'app' so the physical mouse is never hijacked.".into());
         } else {
-            ax::post_scroll_to_pid(pid, window_id, gx, gy, clicks, horizontal, flags);
+            ax::post_scroll_to_pid(pid, window_id, bounds, gx, gy, clicks, horizontal, flags);
         }
         Ok(())
     }
@@ -434,6 +484,40 @@ mod plat {
         windows::activate_app(app_name)
     }
 
+    pub fn activate_window(_pid: u32, window_id: u64, _bounds: Option<Bounds>) -> bool {
+        windows::activate_window_hwnd(window_id)
+    }
+
+    pub fn list_menus(_pid: u32, window_id: u64) -> Result<Vec<MenuItemInfo>, String> {
+        windows::list_menus(window_id)
+    }
+
+    pub fn click_menu(_pid: u32, window_id: u64, menu_path: &[String]) -> Result<String, String> {
+        windows::click_menu(window_id, menu_path)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn drive_file_dialog(
+        pid: u32,
+        _window_id: u64,
+        target_dir: &str,
+        basenames: &[String],
+        select_folder: bool,
+        save_as: &str,
+        confirm: bool,
+        confirm_label: Option<&str>,
+    ) -> Result<FileDialogResult, String> {
+        windows::drive_file_dialog(
+            pid,
+            target_dir,
+            basenames,
+            select_folder,
+            save_as,
+            confirm,
+            confirm_label,
+        )
+    }
+
     pub fn quit_app(app_name: &str) -> Result<String, String> {
         windows::quit_app(app_name)
     }
@@ -482,9 +566,15 @@ mod plat {
         windows::scan_window_elements(window_id, bounds, max_elements, include_static_text)
     }
 
+    pub fn pid_has_window_at(_pid: u32, _gx: f64, _gy: f64) -> bool {
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn post_move(
         _pid: u32,
         window_id: u64,
+        _bounds: Option<Bounds>,
         gx: f64,
         gy: f64,
         dragging: bool,
@@ -521,9 +611,11 @@ mod plat {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn post_mouse_down_up(
         _pid: u32,
         window_id: u64,
+        _bounds: Option<Bounds>,
         gx: f64,
         gy: f64,
         button: &str,
@@ -535,9 +627,11 @@ mod plat {
         windows::post_mouse_down_up(window_id, gx, gy, button, down, mk_mods, use_physical)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn post_scroll(
         _pid: u32,
         window_id: u64,
+        _bounds: Option<Bounds>,
         gx: f64,
         gy: f64,
         clicks: i32,
@@ -647,6 +741,21 @@ fn with_held_keys<T, F: FnOnce() -> Result<T, String>>(
     res
 }
 
+fn ensure_background_right_click_safe(
+    pid: u32,
+    owner: Option<&str>,
+    button: &str,
+    use_phys: bool,
+) -> Result<(), String> {
+    if !use_phys && button.eq_ignore_ascii_case("right") && pid > 0 && plat::active_app().pid != pid {
+        let app_label = owner.unwrap_or("target application");
+        return Err(format!(
+            "Right-click context menu blocked because \"{app_label}\" is running in the background: OS popup context menus render at Topmost level (CGWindowLevel 101 / WS_EX_TOPMOST) over the user's active window. Use native menu bar commands (desktop_menu / click_menu, e.g. ['编辑','删除'] or ['排列','移到最后']), keyboard shortcuts (hotkey / press 'backspace'), or standard left-click instead."
+        ));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // DesktopController
 // ---------------------------------------------------------------------------
@@ -675,7 +784,7 @@ impl DesktopController {
                 use_physical_mouse: false,
                 smooth_move: true,
                 failsafe: true,
-                pause_ms: 40,
+                pause_ms: 10,
                 virtual_cursor: ((sw as f64) * 0.5, (sh as f64) * 0.5),
                 window_cursors: HashMap::new(),
                 last_obs_by_key: HashMap::new(),
@@ -721,7 +830,7 @@ impl DesktopController {
         self.state
             .lock()
             .map(|s| (s.use_physical_mouse, s.smooth_move, s.failsafe, s.pause_ms))
-            .unwrap_or((false, true, true, 40))
+            .unwrap_or((false, true, true, 10))
     }
 
     pub fn check_failsafe(&self) -> Result<(), String> {
@@ -790,6 +899,22 @@ impl DesktopController {
         wait_sec: f64,
     ) -> Result<Option<WindowInfo>, String> {
         self.check_failsafe()?;
+        let trimmed = app_name.trim();
+        let is_url = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+        if background && !is_url {
+            if let Some(existing) = self.resolve_app_window(trimmed) {
+                if self.hud.is_enabled() {
+                    self.hud.focus_app(
+                        &existing.owner,
+                        Some(&format!("后台连接 {}", existing.owner)),
+                        Some(existing.bounds),
+                        Some(existing.window_id),
+                        Some(existing.pid),
+                    );
+                }
+                return Ok(Some(existing));
+            }
+        }
         plat::open_app(app_name, background)?;
         let deadline = Instant::now() + Duration::from_secs_f64(wait_sec.max(0.0));
         let mut found = None;
@@ -816,8 +941,16 @@ impl DesktopController {
 
     pub fn activate_app(&self, app_name: &str) -> Result<String, String> {
         self.check_failsafe()?;
-        let out = plat::activate_app(app_name)?;
-        thread::sleep(Duration::from_millis(150));
+        let out = if let Some(w) = self.resolve_app_window(app_name) {
+            if plat::activate_window(w.pid, w.window_id, Some(w.bounds)) {
+                format!("activated {} (pid={}, wid={})", w.owner, w.pid, w.window_id)
+            } else {
+                plat::activate_app(app_name)?
+            }
+        } else {
+            plat::activate_app(app_name)?
+        };
+        thread::sleep(Duration::from_millis(140));
         if let Some(w) = self.resolve_app_window(app_name) {
             if self.hud.is_enabled() {
                 self.hud.focus_app(
@@ -830,6 +963,23 @@ impl DesktopController {
             }
         }
         Ok(out)
+    }
+
+    pub fn same_pid_front_modals(&self, target: &WindowInfo) -> Vec<WindowInfo> {
+        if target.pid == 0 || target.z_index < 0 {
+            return Vec::new();
+        }
+        self.list_windows(true)
+            .into_iter()
+            .filter(|w| {
+                w.pid == target.pid
+                    && w.window_id != target.window_id
+                    && w.z_index >= 0
+                    && w.z_index < target.z_index
+                    && w.bounds.width >= 80
+                    && w.bounds.height >= 40
+            })
+            .collect()
     }
 
     pub fn quit_app(&self, app_name: &str) -> Result<String, String> {
@@ -948,8 +1098,55 @@ impl DesktopController {
         fuzzy: bool,
         use_ocr: bool,
     ) -> Result<TextMatch, String> {
+        self.click_text_ex(app_name, query, button, clicks, occurrence, match_mode, fuzzy, use_ocr, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn click_text_ex(
+        self: &Arc<Self>,
+        app_name: &str,
+        query: &str,
+        button: &str,
+        clicks: u32,
+        occurrence: usize,
+        match_mode: &str,
+        fuzzy: bool,
+        use_ocr: bool,
+        activate_first: bool,
+    ) -> Result<TextMatch, String> {
         let mut target = self.app(app_name, false, true)?;
-        target.click_text(query, button, clicks, occurrence, match_mode, fuzzy, use_ocr)
+        target.click_text_ex(query, button, clicks, occurrence, match_mode, fuzzy, use_ocr, activate_first)
+    }
+
+    pub fn list_menus(self: &Arc<Self>, app_name: &str) -> Result<Vec<MenuItemInfo>, String> {
+        let mut target = self.app(app_name, false, true)?;
+        target.list_menus()
+    }
+
+    pub fn click_menu(
+        self: &Arc<Self>,
+        app_name: &str,
+        menu_path: &[String],
+        activate: bool,
+    ) -> Result<String, String> {
+        let mut target = self.app(app_name, false, true)?;
+        target.click_menu(menu_path, activate)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn file_dialog(
+        self: &Arc<Self>,
+        app_name: &str,
+        paths: &[String],
+        directory: Option<&str>,
+        extensions: &[String],
+        select_folder: bool,
+        save_as: Option<&str>,
+        confirm: bool,
+        confirm_label: Option<&str>,
+    ) -> Result<FileDialogResult, String> {
+        let mut target = self.app(app_name, false, true)?;
+        target.file_dialog(paths, directory, extensions, select_folder, save_as, confirm, confirm_label)
     }
 
     pub fn wait_text(
@@ -1048,6 +1245,7 @@ impl DesktopController {
             Some(w) => (w.pid, w.window_id, Some(w.bounds), Some(w.owner.as_str())),
             None => (0, 0, None, None),
         };
+        ensure_background_right_click_safe(pid, owner, button, use_phys)?;
         let start = self
             .state
             .lock()
@@ -1069,7 +1267,7 @@ impl DesktopController {
             owner,
             false,
             button,
-            0.18,
+            if use_phys { 0.14 } else { 0.03 },
             smooth,
             false,
             &[],
@@ -1141,13 +1339,14 @@ impl DesktopController {
             Some(w) => (w.pid, w.window_id, Some(w.bounds), Some(w.owner.as_str())),
             None => (0, 0, None, None),
         };
+        ensure_background_right_click_safe(pid, owner, button, use_phys)?;
         let label = if modifiers.is_empty() {
             "拖拽".to_string()
         } else {
             format!("{}+拖拽", modifiers.join("+"))
         };
         with_held_keys(pid, wid, modifiers, use_phys, || {
-            plat::post_mouse_down_up(pid, wid, start.0, start.1, button, true, modifiers, use_phys)?;
+            plat::post_mouse_down_up(pid, wid, bounds, start.0, start.1, button, true, modifiers, use_phys)?;
             let res = self.glide_between(
                 start,
                 (x, y),
@@ -1164,7 +1363,7 @@ impl DesktopController {
                 use_phys,
                 Some(&label),
             );
-            let _ = plat::post_mouse_down_up(pid, wid, x, y, button, false, modifiers, use_phys);
+            let _ = plat::post_mouse_down_up(pid, wid, bounds, x, y, button, false, modifiers, use_phys);
             res
         })?;
         if let Ok(mut st) = self.state.lock() {
@@ -1222,7 +1421,7 @@ impl DesktopController {
 
         if let Some(orig) = restore_phys {
             thread::sleep(Duration::from_millis(25));
-            let _ = plat::post_move(0, 0, orig.x as f64, orig.y as f64, false, "left", &[], true);
+            let _ = plat::post_move(0, 0, None, orig.x as f64, orig.y as f64, false, "left", &[], true);
         }
 
         if let Ok((_, last_xy)) = &res {
@@ -1247,9 +1446,10 @@ impl DesktopController {
         modifiers: &[String],
         use_phys: bool,
     ) -> Result<(usize, (f64, f64)), String> {
+        ensure_background_right_click_safe(pid, owner, button, use_phys)?;
         let mut total_samples = 0usize;
         let mut last_pt = (0.0, 0.0);
-        let per_stroke_dur = (duration_sec.clamp(0.08, 8.0)) / (strokes.len().max(1) as f64);
+        let per_stroke_dur = (duration_sec.clamp(0.04, 30.0)) / (strokes.len().max(1) as f64);
         let label = if modifiers.is_empty() {
             "绘制路径".to_string()
         } else {
@@ -1304,14 +1504,14 @@ impl DesktopController {
                         if pid > 0 { Some(pid) } else { None },
                     );
                 }
-                plat::post_move(pid, wid, p0.0, p0.1, false, button, modifiers, use_phys)?;
-                thread::sleep(Duration::from_millis(18));
+                plat::post_move(pid, wid, clamp_bounds, p0.0, p0.1, false, button, modifiers, use_phys)?;
+                thread::sleep(Duration::from_millis(4));
 
                 // Press down at start vertex
-                plat::post_mouse_down_up(pid, wid, p0.0, p0.1, button, true, modifiers, use_phys)?;
-                thread::sleep(Duration::from_millis(18));
+                plat::post_mouse_down_up(pid, wid, clamp_bounds, p0.0, p0.1, button, true, modifiers, use_phys)?;
+                thread::sleep(Duration::from_millis(8));
 
-                // Measure total geometric length for proportional timing
+                // Measure total geometric length for proportional deadline pacing
                 let mut total_len = 0.0f64;
                 for seg in mapped.windows(2) {
                     let dx = seg[1].0 - seg[0].0;
@@ -1321,8 +1521,15 @@ impl DesktopController {
                 let total_len = total_len.max(1.0);
 
                 let stroke_res: Result<(), String> = (|| {
+                    let stroke_start = Instant::now();
+                    let mut accum_len = 0.0f64;
+                    let mut last_hud_sent = Instant::now()
+                        .checked_sub(Duration::from_millis(20))
+                        .unwrap_or_else(Instant::now);
                     let mut since_check = 0usize;
-                    for seg in mapped.windows(2) {
+                    let mut sample_idx = 0usize;
+                    let seg_count = mapped.len().saturating_sub(1);
+                    for (seg_i, seg) in mapped.windows(2).enumerate() {
                         let a = seg[0];
                         let b = seg[1];
                         let dx = b.0 - a.0;
@@ -1331,15 +1538,12 @@ impl DesktopController {
                         if seg_len < 0.5 {
                             continue;
                         }
-                        let steps = ((seg_len / 9.0).round() as usize).clamp(2, 40);
-                        let seg_dur = per_stroke_dur * (seg_len / total_len);
-                        let sleep_ms = ((seg_dur * 1000.0) / (steps as f64))
-                            .round()
-                            .clamp(4.0, 16.0) as u64;
+                        let steps = ((seg_len / 6.0).round() as usize).clamp(1, 32);
+                        let step_len = seg_len / (steps as f64);
 
                         for i in 1..=steps {
                             since_check += 1;
-                            if since_check >= 8 {
+                            if since_check >= 12 {
                                 self.check_failsafe()?;
                                 since_check = 0;
                             }
@@ -1350,7 +1554,12 @@ impl DesktopController {
                                 Some(bnd) => bnd.clamp_point(px, py),
                                 None => (px, py),
                             };
-                            if self.hud.is_enabled() {
+                            accum_len += step_len;
+                            let is_final = seg_i + 1 == seg_count && i == steps;
+                            if self.hud.is_enabled()
+                                && (is_final || last_hud_sent.elapsed() >= Duration::from_millis(16))
+                            {
+                                last_hud_sent = Instant::now();
                                 self.hud.cursor(
                                     cx,
                                     cy,
@@ -1362,19 +1571,30 @@ impl DesktopController {
                                     if pid > 0 { Some(pid) } else { None },
                                 );
                             }
-                            plat::post_move(pid, wid, cx, cy, true, button, modifiers, use_phys)?;
+                            plat::post_move(pid, wid, clamp_bounds, cx, cy, true, button, modifiers, use_phys)?;
                             total_samples += 1;
+                            sample_idx += 1;
                             last_pt = (cx, cy);
-                            thread::sleep(Duration::from_millis(sleep_ms));
+
+                            let target_dur =
+                                Duration::from_secs_f64(per_stroke_dur * (accum_len / total_len));
+                            if let Some(rem) = target_dur.checked_sub(stroke_start.elapsed()) {
+                                if rem >= Duration::from_millis(2) {
+                                    thread::sleep(rem.min(Duration::from_millis(16)));
+                                }
+                            } else if sample_idx % 6 == 0 {
+                                thread::sleep(Duration::from_millis(1));
+                            }
                         }
                     }
                     Ok(())
                 })();
 
-                thread::sleep(Duration::from_millis(16));
+                thread::sleep(Duration::from_millis(8));
                 let _ = plat::post_mouse_down_up(
                     pid,
                     wid,
+                    clamp_bounds,
                     last_pt.0,
                     last_pt.1,
                     button,
@@ -1384,7 +1604,7 @@ impl DesktopController {
                 );
                 stroke_res?;
                 if s_idx + 1 < strokes.len() {
-                    thread::sleep(Duration::from_millis(24));
+                    thread::sleep(Duration::from_millis(8));
                 }
             }
             Ok((total_samples, last_pt))
@@ -1432,7 +1652,7 @@ impl DesktopController {
             );
         }
         with_held_keys(pid, wid, modifiers, use_phys, || {
-            plat::post_scroll(pid, wid, gx, gy, clicks, horizontal, modifiers, use_phys)
+            plat::post_scroll(pid, wid, bounds, gx, gy, clicks, horizontal, modifiers, use_phys)
         })?;
         self.post_action_pause();
         Ok(())
@@ -1532,18 +1752,20 @@ impl DesktopController {
                 );
             }
             if dragging || use_phys {
-                plat::post_move(pid, window_id, ex, ey, dragging, button, modifiers, use_phys)?;
+                plat::post_move(pid, window_id, clamp_bounds, ex, ey, dragging, button, modifiers, use_phys)?;
             }
             return Ok(());
         }
 
+        let dur = duration_sec.clamp(0.015, 1.5);
         let steps = if straight {
-            ((dist / 10.0).round() as usize).clamp(4, 60)
+            ((dist / 12.0).round() as usize).clamp(3, 48)
+        } else if !dragging && dur <= 0.05 {
+            3
         } else {
-            ((dist / 22.0).round() as usize).clamp(6, 20)
+            ((dist / 26.0).round() as usize).clamp(4, 16)
         };
-        let dur = duration_sec.clamp(0.08, 1.5);
-        let sleep_ms = ((dur * 1000.0) / (steps as f64)).round().clamp(5.0, 22.0) as u64;
+        let sleep_ms = ((dur * 1000.0) / (steps as f64)).round().clamp(4.0, 20.0) as u64;
 
         let arc_mag = if straight { 0.0 } else { (dist * 0.045).min(18.0) };
         let (nx, ny) = (-dy / dist, dx / dist);
@@ -1575,7 +1797,7 @@ impl DesktopController {
                 );
             }
             if dragging || use_phys {
-                plat::post_move(pid, window_id, px, py, dragging, button, modifiers, use_phys)?;
+                plat::post_move(pid, window_id, clamp_bounds, px, py, dragging, button, modifiers, use_phys)?;
             }
             if i < steps {
                 thread::sleep(Duration::from_millis(sleep_ms));
@@ -1603,6 +1825,7 @@ pub struct AppTarget {
     pub last_shot_size: Option<(u32, u32)>,
     pub last_elements: Vec<UiElement>,
     pub last_obs_image: Option<RgbaImage>,
+    pub last_refresh_at: Option<Instant>,
 }
 
 impl AppTarget {
@@ -1620,6 +1843,7 @@ impl AppTarget {
             last_shot_size: None,
             last_elements: Vec::new(),
             last_obs_image: None,
+            last_refresh_at: Some(Instant::now()),
         }
     }
 
@@ -1637,6 +1861,13 @@ impl AppTarget {
     }
 
     pub fn refresh(&mut self) -> Result<WindowInfo, String> {
+        if self
+            .last_refresh_at
+            .map(|t| t.elapsed() < Duration::from_millis(250))
+            .unwrap_or(false)
+        {
+            return Ok(self.info());
+        }
         let wins = self.desktop.list_windows(true);
         let found = wins
             .iter()
@@ -1652,12 +1883,16 @@ impl AppTarget {
         self.bounds = info.bounds;
         self.z_index = info.z_index;
         self.occluded = info.occluded;
+        self.last_refresh_at = Some(Instant::now());
         Ok(info)
     }
 
     fn local_to_screen(&self, lx: f64, ly: f64) -> (f64, f64) {
         let gx = (self.bounds.x as f64) + lx;
         let gy = (self.bounds.y as f64) + ly;
+        if !self.bounds.contains(gx, gy) && plat::pid_has_window_at(self.pid, gx, gy) {
+            return (gx, gy);
+        }
         self.bounds.clamp_point(gx, gy)
     }
 
@@ -1687,6 +1922,7 @@ impl AppTarget {
     }
 
     pub fn elements(&mut self, max_elements: usize, include_static_text: bool) -> Vec<UiElement> {
+        self.last_refresh_at = None;
         let _ = self.refresh();
         let elems = plat::scan_window_elements(
             self.pid,
@@ -1705,6 +1941,7 @@ impl AppTarget {
         include_static_text: bool,
         include_ocr: bool,
     ) -> Result<InspectResult, String> {
+        self.last_refresh_at = None;
         let win = self.refresh()?;
         let elems = plat::scan_window_elements(
             self.pid,
@@ -1714,7 +1951,35 @@ impl AppTarget {
             include_static_text,
         );
         self.last_elements = elems.clone();
-        let mut summary = format!(
+        let mut summary = String::new();
+        let front_modals = self.desktop.same_pid_front_modals(&win);
+        if !front_modals.is_empty() {
+            summary.push_str("[BLOCKING_MODAL_DETECTED] Same-app popup window(s) stacked IN FRONT of target window:\n");
+            for m in front_modals.iter().take(3) {
+                summary.push_str(&format!(
+                    "  - wid={} title=\"{}\" ({}x{} @ {},{}, z={}) — inspect/dismiss via app=\"{}\" if main clicks are blocked\n",
+                    m.window_id, m.title, m.bounds.width, m.bounds.height, m.bounds.x, m.bounds.y, m.z_index, m.window_id
+                ));
+                let m_elems = plat::scan_window_elements(m.pid, m.window_id, m.bounds, 16, true);
+                if !m_elems.is_empty() {
+                    summary.push_str("    Modal controls: ");
+                    let brief: Vec<String> = m_elems
+                        .iter()
+                        .take(10)
+                        .map(|e| format!("{} \"{}\"", e.role, if e.label.is_empty() { &e.value } else { &e.label }))
+                        .collect();
+                    summary.push_str(&brief.join(" | "));
+                    summary.push('\n');
+                } else if let Ok(m_img) = plat::screenshot_window(m.window_id) {
+                    let m_ocr = plat::ocr_image(&m_img, Some((m.bounds.width, m.bounds.height)));
+                    if !m_ocr.is_empty() {
+                        let brief: Vec<&str> = m_ocr.iter().take(10).map(|l| l.text.as_str()).collect();
+                        summary.push_str(&format!("    Modal OCR: {}\n", brief.join(" | ")));
+                    }
+                }
+            }
+        }
+        summary.push_str(&format!(
             "Window: {} (wid={}, pid={}, {}x{} @ {},{})\n{}",
             win.owner,
             win.window_id,
@@ -1724,7 +1989,7 @@ impl AppTarget {
             win.bounds.x,
             win.bounds.y,
             format_elements_table(&elems, max_elements)
-        );
+        ));
         let mut ocr_lines = Vec::new();
         if include_ocr || elems.is_empty() {
             if let Ok(img) = self.screenshot() {
@@ -1922,6 +2187,24 @@ impl AppTarget {
         fuzzy: bool,
         use_ocr: bool,
     ) -> Result<TextMatch, String> {
+        self.click_text_ex(query, button, clicks, occurrence, match_mode, fuzzy, use_ocr, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn click_text_ex(
+        &mut self,
+        query: &str,
+        button: &str,
+        clicks: u32,
+        occurrence: usize,
+        match_mode: &str,
+        fuzzy: bool,
+        use_ocr: bool,
+        activate_first: bool,
+    ) -> Result<TextMatch, String> {
+        if activate_first {
+            let _ = self.activate();
+        }
         let hits = self.find_text(query, match_mode, fuzzy, use_ocr)?;
         if hits.is_empty() {
             return Err(format!(
@@ -1943,6 +2226,70 @@ impl AppTarget {
             Some(&label),
         )?;
         Ok(chosen)
+    }
+
+    pub fn list_menus(&mut self) -> Result<Vec<MenuItemInfo>, String> {
+        let _ = self.refresh();
+        plat::list_menus(self.pid, self.window_id)
+    }
+
+    pub fn click_menu(&mut self, menu_path: &[String], activate: bool) -> Result<String, String> {
+        self.desktop.check_failsafe()?;
+        let _ = self.refresh();
+        if activate {
+            let _ = plat::activate_window(self.pid, self.window_id, Some(self.bounds));
+            thread::sleep(Duration::from_millis(120));
+        }
+        if self.desktop.hud.is_enabled() {
+            self.desktop.hud.action(
+                &format!("菜单 {}", menu_path.join(" → ")),
+                Some(&self.owner),
+                Some(self.bounds),
+                Some(self.window_id),
+                Some(self.pid),
+            );
+        }
+        let res = plat::click_menu(self.pid, self.window_id, menu_path)?;
+        self.desktop.post_action_pause();
+        Ok(res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn file_dialog(
+        &mut self,
+        paths: &[String],
+        directory: Option<&str>,
+        extensions: &[String],
+        select_folder: bool,
+        save_as: Option<&str>,
+        confirm: bool,
+        confirm_label: Option<&str>,
+    ) -> Result<FileDialogResult, String> {
+        self.desktop.check_failsafe()?;
+        let _ = self.refresh();
+        let (target_dir, basenames) =
+            resolve_file_dialog_targets(paths, directory, extensions, select_folder)?;
+        if self.desktop.hud.is_enabled() {
+            self.desktop.hud.action(
+                &format!("文件框选择 ({}项)", basenames.len()),
+                Some(&self.owner),
+                Some(self.bounds),
+                Some(self.window_id),
+                Some(self.pid),
+            );
+        }
+        let res = plat::drive_file_dialog(
+            self.pid,
+            self.window_id,
+            &target_dir,
+            &basenames,
+            select_folder,
+            save_as.unwrap_or(""),
+            confirm,
+            confirm_label,
+        )?;
+        self.desktop.post_action_pause();
+        Ok(res)
     }
 
     pub fn wait_text(
@@ -2182,6 +2529,7 @@ impl AppTarget {
         self.desktop.check_failsafe()?;
         let _ = self.refresh();
         let (use_phys, smooth, _, _) = self.desktop.settings();
+        ensure_background_right_click_safe(self.pid, Some(&self.owner), button, use_phys)?;
         let start = self.current_cursor_in_window();
         let (gx, gy) = self.local_to_screen(lx, ly);
         let act_default = if clicks >= 2 {
@@ -2201,7 +2549,7 @@ impl AppTarget {
             Some(&self.owner),
             false,
             button,
-            0.16,
+            if use_phys { 0.14 } else { 0.03 },
             smooth,
             false,
             &[],
@@ -2279,6 +2627,7 @@ impl AppTarget {
         self.desktop.check_failsafe()?;
         let _ = self.refresh();
         let (use_phys, _, _, _) = self.desktop.settings();
+        ensure_background_right_click_safe(self.pid, Some(&self.owner), button, use_phys)?;
         let start = self.current_cursor_in_window();
         let end = self.local_to_screen(lx, ly);
         let label = if modifiers.is_empty() {
@@ -2290,6 +2639,7 @@ impl AppTarget {
             plat::post_mouse_down_up(
                 self.pid,
                 self.window_id,
+                Some(self.bounds),
                 start.0,
                 start.1,
                 button,
@@ -2316,6 +2666,7 @@ impl AppTarget {
             let _ = plat::post_mouse_down_up(
                 self.pid,
                 self.window_id,
+                Some(self.bounds),
                 end.0,
                 end.1,
                 button,
@@ -2376,7 +2727,7 @@ impl AppTarget {
 
         if let Some(orig) = restore_phys {
             thread::sleep(Duration::from_millis(25));
-            let _ = plat::post_move(0, 0, orig.x as f64, orig.y as f64, false, "left", &[], true);
+            let _ = plat::post_move(0, 0, None, orig.x as f64, orig.y as f64, false, "left", &[], true);
         }
 
         if let Ok((_, last_xy)) = &res {
@@ -2436,7 +2787,17 @@ impl AppTarget {
             );
         }
         with_held_keys(self.pid, self.window_id, modifiers, use_phys, || {
-            plat::post_scroll(self.pid, self.window_id, gx, gy, clicks, horizontal, modifiers, use_phys)
+            plat::post_scroll(
+                self.pid,
+                self.window_id,
+                Some(self.bounds),
+                gx,
+                gy,
+                clicks,
+                horizontal,
+                modifiers,
+                use_phys,
+            )
         })?;
         self.desktop.post_action_pause();
         Ok(())
@@ -2537,7 +2898,13 @@ impl AppTarget {
     }
 
     pub fn activate(&mut self) -> Result<String, String> {
-        let out = self.desktop.activate_app(&self.owner)?;
+        let _ = self.refresh();
+        let out = if plat::activate_window(self.pid, self.window_id, Some(self.bounds)) {
+            format!("activated {} (pid={}, wid={})", self.owner, self.pid, self.window_id)
+        } else {
+            self.desktop.activate_app(&self.owner)?
+        };
+        thread::sleep(Duration::from_millis(120));
         let _ = self.refresh();
         Ok(out)
     }
@@ -2545,4 +2912,106 @@ impl AppTarget {
     pub fn clear_hud(&self) {
         self.desktop.clear_hud(Some(&self.owner), Some(self.window_id));
     }
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        #[cfg(windows)]
+        let home = std::env::var("USERPROFILE").unwrap_or_default();
+        #[cfg(not(windows))]
+        let home = std::env::var("HOME").unwrap_or_default();
+        if !home.is_empty() {
+            if trimmed == "~" {
+                return PathBuf::from(home);
+            }
+            return PathBuf::from(home).join(&trimmed[2..]);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+fn resolve_file_dialog_targets(
+    paths: &[String],
+    directory: Option<&str>,
+    extensions: &[String],
+    select_folder: bool,
+) -> Result<(String, Vec<String>), String> {
+    let norm_exts: Vec<String> = extensions
+        .iter()
+        .map(|e| e.trim().trim_start_matches('.').to_lowercase())
+        .filter(|e| !e.is_empty())
+        .collect();
+
+    if !paths.is_empty() {
+        let mut resolved_paths: Vec<PathBuf> = Vec::new();
+        for p in paths {
+            let pb = expand_tilde_path(p);
+            if !pb.exists() {
+                return Err(format!("File/path does not exist: {}", pb.display()));
+            }
+            let canon = fs::canonicalize(&pb).unwrap_or(pb);
+            resolved_paths.push(canon);
+        }
+        let parent_dir = resolved_paths[0]
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut names = Vec::new();
+        for p in &resolved_paths {
+            if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
+                names.push(n.to_string());
+            }
+        }
+        return Ok((parent_dir, names));
+    }
+
+    if let Some(dir_raw) = directory.filter(|s| !s.trim().is_empty()) {
+        let dir_pb = expand_tilde_path(dir_raw);
+        if !dir_pb.is_dir() {
+            return Err(format!("Directory does not exist: {}", dir_pb.display()));
+        }
+        let canon_dir = fs::canonicalize(&dir_pb).unwrap_or(dir_pb);
+        let dir_str = canon_dir.to_string_lossy().into_owned();
+        if select_folder {
+            return Ok((dir_str, Vec::new()));
+        }
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&canon_dir)
+            .map_err(|e| format!("Failed to read directory {}: {e}", canon_dir.display()))?
+        {
+            let Ok(entry) = entry else { continue };
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            if !norm_exts.is_empty() {
+                let ext = p
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_lowercase())
+                    .unwrap_or_default();
+                if !norm_exts.contains(&ext) {
+                    continue;
+                }
+            }
+            names.push(name.to_string());
+        }
+        names.sort();
+        if names.is_empty() {
+            return Err(format!(
+                "No matching files found in \"{}\" (extensions={:?})",
+                dir_str, extensions
+            ));
+        }
+        return Ok((dir_str, names));
+    }
+
+    Ok((String::new(), Vec::new()))
 }

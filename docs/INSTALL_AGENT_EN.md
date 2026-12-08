@@ -1,6 +1,6 @@
 # Agent Installation Runbook
 
-This runbook is written for **Antigravity**, **Codex**, **Claude Code**, and other local command-capable AI agents to install and verify the **Computer Use (v2.0.0 Pure-Rust Zero-Dependency)** plugin with zero manual setup. **No Python, no Rust toolchain, no `.venv`, no external API keys**, and no modifications to the Antigravity application binary are required.
+This runbook is written for **Antigravity**, **Codex**, **Claude Code**, and other local command-capable AI agents to install and verify **Computer Use (v2.4.0 Pure-Rust Zero-Dependency)** in one fast pass (no extra GitHub REST API pre-probing required — download `releases/latest/download/computer-use-plugin.zip` directly). **No Python, no Rust toolchain, no `.venv`, no external API keys**, and no modifications to the Antigravity application binary are required.
 
 ---
 
@@ -56,7 +56,7 @@ This runbook is written for **Antigravity**, **Codex**, **Claude Code**, and oth
 The installer automatically:
 - Copies the plugin bundle into `~/.gemini/config/plugins/computer-use` (`%USERPROFILE%\.gemini\config\plugins\computer-use` on Windows) and cleans up any legacy Python v1.x `.venv` files;
 - Installs the matching precompiled native binary (`bin/<platform>/computer-use[.exe]` from the bundle, or downloads it from GitHub Releases; falls back to `cargo build --release` only if offline and Rust is installed);
-- Clears macOS quarantine attributes, applies ad-hoc signature, and writes `mcp_config.json`.
+- Clears macOS quarantine attributes, applies ad-hoc signature, writes `mcp_config.json`, and automatically calls `RefreshMcpServers` when running inside Antigravity so MCP tools become active immediately.
 
 ### Step 3: Verify installation and OS permissions
 1. Confirm `plugin.json`, `mcp_config.json`, and the native binary exist in the installed plugin directory, and note the installed `version`.

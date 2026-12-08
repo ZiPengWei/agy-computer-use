@@ -3,6 +3,7 @@ pub mod hud;
 pub mod ocr;
 
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,7 +18,7 @@ use crate::macos::ax::{
     CGDisplayPixelsWide, CGEventCreate, CGEventGetLocation, CGMainDisplayID,
     CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess,
 };
-use crate::types::{ActiveApp, Bounds, Permissions, Point, ShellOutput};
+use crate::types::{expand_app_aliases, ActiveApp, Bounds, Permissions, Point, ShellOutput};
 use crate::vision_tools::load_rgba_from_path;
 
 pub fn check_permissions(prompt: bool) -> Permissions {
@@ -143,17 +144,244 @@ pub fn active_app() -> ActiveApp {
     }
 }
 
+fn read_plist_strings(path: &Path, keys: &[&str]) -> Vec<String> {
+    if !path.is_file() {
+        return Vec::new();
+    }
+    let _pool = AutoReleasePool::new();
+    let mut vals = Vec::new();
+    unsafe {
+        let ns_path = nsstring_from_str(&path.to_string_lossy());
+        let dict: *mut Object = msg_send![class!(NSDictionary), dictionaryWithContentsOfFile: ns_path];
+        if dict.is_null() {
+            return vals;
+        }
+        for k in keys {
+            let ns_k = nsstring_from_str(k);
+            let obj: *mut Object = msg_send![dict, objectForKey: ns_k];
+            if !obj.is_null() {
+                let is_str: objc::runtime::BOOL = msg_send![obj, isKindOfClass: class!(NSString)];
+                if is_str == objc::runtime::YES {
+                    let s = nsstring_to_string(obj).trim().to_string();
+                    if !s.is_empty() {
+                        vals.push(s);
+                    }
+                }
+            }
+        }
+    }
+    vals
+}
+
+fn bundle_names_for_app(bundle_path: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(stem) = bundle_path.file_stem().and_then(|s| s.to_str()) {
+        names.push(stem.to_string());
+    }
+    let contents = bundle_path.join("Contents");
+    names.extend(read_plist_strings(
+        &contents.join("Info.plist"),
+        &["CFBundleDisplayName", "CFBundleName", "CFBundleIdentifier"],
+    ));
+    let res = contents.join("Resources");
+    for lproj in ["zh-Hans.lproj", "zh_CN.lproj", "Base.lproj", "en.lproj"] {
+        names.extend(read_plist_strings(
+            &res.join(lproj).join("InfoPlist.strings"),
+            &["CFBundleDisplayName", "CFBundleName"],
+        ));
+    }
+    names
+}
+
+fn collect_app_bundles(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > max_depth || !dir.is_dir() {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        if p.extension().and_then(|s| s.to_str()).map(|e| e.eq_ignore_ascii_case("app")).unwrap_or(false) {
+            out.push(p);
+        } else if depth < max_depth {
+            collect_app_bundles(&p, depth + 1, max_depth, out);
+        }
+    }
+}
+
+/// Resolve an application query (Chinese display name, English name, alias, bundle ID, or path)
+/// to an installed `.app` bundle path, including apps inside subfolders like `/Applications/设计/`.
+pub fn resolve_installed_app_bundle(query: &str) -> Option<PathBuf> {
+    let qt = query.trim();
+    if qt.is_empty() {
+        return None;
+    }
+    let direct = PathBuf::from(qt);
+    if direct.exists()
+        && direct
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("app"))
+            .unwrap_or(false)
+    {
+        return Some(direct);
+    }
+
+    let aliases = expand_app_aliases(qt);
+    let aliases_lower: Vec<String> = aliases.iter().map(|a| a.to_lowercase()).collect();
+
+    // Fast path 1: Spotlight mdfind across expanded aliases
+    let mut clauses = Vec::new();
+    for a in aliases.iter().take(10) {
+        let esc = a.replace('\\', "\\\\").replace('\'', "\\'");
+        clauses.push(format!("kMDItemDisplayName == '*{esc}*'cd"));
+        clauses.push(format!("kMDItemFSName == '*{esc}*'cd"));
+        if esc.contains('.') {
+            clauses.push(format!("kMDItemCFBundleIdentifier == '{esc}'cd"));
+        }
+    }
+    if !clauses.is_empty() {
+        let mdfind_expr = format!(
+            "kMDItemContentType == 'com.apple.application-bundle' && ({})",
+            clauses.join(" || ")
+        );
+        if let Ok(out) = Command::new("/usr/bin/mdfind").arg(&mdfind_expr).output() {
+            if out.status.success() {
+                let mut best: Option<(i32, PathBuf)> = None;
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let p = PathBuf::from(line.trim());
+                    if !p.exists() {
+                        continue;
+                    }
+                    let ps = p.to_string_lossy();
+                    // Prefer /Applications and /System/Applications over caches/trash/backups
+                    let mut score = if ps.starts_with("/Applications/") || ps.starts_with("/System/Applications/") {
+                        100
+                    } else if ps.contains("/Applications/") {
+                        80
+                    } else if ps.contains("/Library/") || ps.contains("/.Trash/") || ps.contains("/DerivedData/") {
+                        -50
+                    } else {
+                        20
+                    };
+                    let names = bundle_names_for_app(&p);
+                    let names_l: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
+                    if names_l.iter().any(|n| aliases_lower.contains(n)) {
+                        score += 60;
+                    } else if names_l.iter().any(|n| aliases_lower.iter().any(|a| n.contains(a) || a.contains(n))) {
+                        score += 25;
+                    }
+                    // Prefer shallower paths
+                    score -= (p.components().count() as i32) * 2;
+                    if best.as_ref().map(|(bs, _)| score > *bs).unwrap_or(true) {
+                        best = Some((score, p));
+                    }
+                }
+                if let Some((score, path)) = best {
+                    if score > 0 {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fast path 2: Direct recursive walk of /Applications, /System/Applications, ~/Applications (works even if Spotlight is off)
+    let mut roots = vec![
+        PathBuf::from("/Applications"),
+        PathBuf::from("/System/Applications"),
+        PathBuf::from("/System/Applications/Utilities"),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        roots.push(PathBuf::from(home).join("Applications"));
+    }
+    let mut bundles = Vec::new();
+    for r in roots {
+        collect_app_bundles(&r, 0, 3, &mut bundles);
+    }
+
+    let mut best: Option<(i32, PathBuf)> = None;
+    for b in bundles {
+        let names = bundle_names_for_app(&b);
+        let names_l: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
+        let mut score = 0;
+        if names_l.iter().any(|n| aliases_lower.contains(n)) {
+            score = 100;
+        } else if names_l.iter().any(|n| {
+            aliases_lower
+                .iter()
+                .any(|a| a.chars().count() >= 2 && (n.contains(a) || a.contains(n)))
+        }) {
+            score = 50;
+        }
+        if score > 0 {
+            score -= (b.components().count() as i32) * 2;
+            if best.as_ref().map(|(bs, _)| score > *bs).unwrap_or(true) {
+                best = Some((score, b));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 pub fn open_app(app_name: &str, background: bool) -> Result<(), String> {
+    let trimmed = app_name.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let mut cmd = Command::new("/usr/bin/open");
+        if background {
+            cmd.arg("-g");
+        }
+        cmd.arg(trimmed);
+        let status = cmd
+            .status()
+            .map_err(|e| format!("open {trimmed} failed: {e}"))?;
+        if !status.success() {
+            return Err(format!("open {trimmed} exited with {status}"));
+        }
+        return Ok(());
+    }
+
+    if let Some(bundle) = resolve_installed_app_bundle(trimmed) {
+        let mut cmd = Command::new("/usr/bin/open");
+        if background {
+            cmd.arg("-g");
+        }
+        cmd.arg(&bundle);
+        let status = cmd
+            .status()
+            .map_err(|e| format!("open {} failed: {e}", bundle.display()))?;
+        if status.success() {
+            return Ok(());
+        }
+    }
+
+    if trimmed.contains('.') && !trimmed.contains(' ') && !trimmed.contains('/') {
+        let mut cmd = Command::new("/usr/bin/open");
+        if background {
+            cmd.arg("-g");
+        }
+        cmd.args(["-b", trimmed]);
+        if let Ok(status) = cmd.status() {
+            if status.success() {
+                return Ok(());
+            }
+        }
+    }
+
     let mut cmd = Command::new("/usr/bin/open");
     if background {
         cmd.arg("-g");
     }
-    cmd.args(["-a", app_name]);
+    cmd.args(["-a", trimmed]);
     let status = cmd
         .status()
-        .map_err(|e| format!("open -a {app_name} failed: {e}"))?;
+        .map_err(|e| format!("open -a {trimmed} failed: {e}"))?;
     if !status.success() {
-        return Err(format!("open -a {app_name} exited with {status}"));
+        return Err(format!("open -a {trimmed} exited with {status}"));
     }
     Ok(())
 }
@@ -170,6 +398,19 @@ pub fn run_applescript(script: &str) -> Result<String, String> {
 }
 
 pub fn activate_app(app_name: &str) -> Result<String, String> {
+    if let Some(win) = ax::resolve_app_window(app_name, 0) {
+        if ax::activate_pid_window(win.pid, win.window_id, Some(win.bounds)) {
+            return Ok(format!("activated {} (pid={})", win.owner, win.pid));
+        }
+    }
+    if let Some(bundle) = resolve_installed_app_bundle(app_name) {
+        let status = Command::new("/usr/bin/open").arg(&bundle).status();
+        if let Ok(s) = status {
+            if s.success() {
+                return Ok(format!("activated {}", bundle.display()));
+            }
+        }
+    }
     let safe = app_name.replace('\\', "\\\\").replace('"', "\\\"");
     run_applescript(&format!("tell application \"{safe}\" to activate"))
 }

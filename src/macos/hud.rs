@@ -91,6 +91,7 @@ struct HudController {
     last_window_poll: Instant,
     should_quit: bool,
     view_class: *const Class,
+    window_class: *const Class,
 }
 
 #[link(name = "AppKit", kind = "framework")]
@@ -123,6 +124,39 @@ unsafe fn primary_screen_height() -> f64 {
     frame.size.height
 }
 
+unsafe fn usable_top_for_point(gx: f64, gy: f64, primary_h: f64) -> f64 {
+    let screens: *mut Object = msg_send![class!(NSScreen), screens];
+    if screens.is_null() {
+        return 30.0;
+    }
+    let count: usize = msg_send![screens, count];
+    if count == 0 {
+        return 30.0;
+    }
+    let mut fallback = 30.0;
+    for i in 0..count {
+        let scr: *mut Object = msg_send![screens, objectAtIndex: i];
+        if scr.is_null() {
+            continue;
+        }
+        let f: CGRect = msg_send![scr, frame];
+        let v: CGRect = msg_send![scr, visibleFrame];
+        let s_top = primary_h - (f.origin.y + f.size.height);
+        let v_top = primary_h - (v.origin.y + v.size.height);
+        if i == 0 {
+            fallback = v_top;
+        }
+        if gx >= f.origin.x
+            && gx <= f.origin.x + f.size.width
+            && gy >= s_top
+            && gy <= s_top + f.size.height
+        {
+            return v_top;
+        }
+    }
+    fallback
+}
+
 fn compute_cocoa_frame(bounds: Bounds) -> CGRect {
     let bx = bounds.x as f64;
     let by = bounds.y as f64;
@@ -141,7 +175,12 @@ fn compute_cocoa_frame(bounds: Bounds) -> CGRect {
 }
 
 impl HudController {
-    fn ensure_track_window(track: &mut AppOverlayTrack, ctrl_ptr: *mut c_void, view_cls: *const Class) {
+    fn ensure_track_window(
+        track: &mut AppOverlayTrack,
+        ctrl_ptr: *mut c_void,
+        view_cls: *const Class,
+        window_cls: *const Class,
+    ) {
         if !track.ns_window.is_null() {
             return;
         }
@@ -150,7 +189,7 @@ impl HudController {
         };
         let frame = compute_cocoa_frame(bounds);
         unsafe {
-            let win_alloc: *mut Object = msg_send![class!(NSWindow), alloc];
+            let win_alloc: *mut Object = msg_send![window_cls, alloc];
             let win: *mut Object = msg_send![
                 win_alloc,
                 initWithContentRect: frame
@@ -301,6 +340,7 @@ impl HudController {
 
         let now = Instant::now();
         let view_cls = self.view_class;
+        let window_cls = self.window_class;
         let mut is_new = false;
         let track = self.tracks.entry(wid).or_insert_with(|| {
             is_new = true;
@@ -393,7 +433,7 @@ impl HudController {
         }
 
         if track.bounds.is_some() && track.ns_window.is_null() {
-            Self::ensure_track_window(track, ctrl_ptr, view_cls);
+            Self::ensure_track_window(track, ctrl_ptr, view_cls, window_cls);
             Self::order_track_above_target(track);
         }
     }
@@ -416,6 +456,7 @@ impl HudController {
         }
 
         let view_cls = self.view_class;
+        let window_cls = self.window_class;
         for (&wid, track) in self.tracks.iter_mut() {
             let Some((target_z, owner, pid, live_bounds)) = normal_order.get(&wid) else {
                 if !track.ns_window.is_null() && track.ordered_visible {
@@ -446,7 +487,7 @@ impl HudController {
             }
             track.bounds = Some(*live_bounds);
 
-            Self::ensure_track_window(track, ctrl_ptr, view_cls);
+            Self::ensure_track_window(track, ctrl_ptr, view_cls, window_cls);
             if track.ns_window.is_null() {
                 continue;
             }
@@ -584,10 +625,18 @@ impl HudController {
         let alpha = track.visible_alpha;
         let (bx, by, bw, bh) = (wb.x as f64, wb.y as f64, wb.width as f64, wb.height as f64);
         let (ar, ag, ab) = TRACK_PALETTES[track.palette_idx % TRACK_PALETTES.len()];
-        let origin_x = bx - PAD_X;
-        let origin_y = by - PAD_TOP;
+        let primary_h = primary_screen_height();
+        let actual_cocoa: CGRect = if !track.ns_window.is_null() {
+            msg_send![track.ns_window, frame]
+        } else {
+            compute_cocoa_frame(wb)
+        };
+        let origin_x = actual_cocoa.origin.x;
+        let origin_y = primary_h - (actual_cocoa.origin.y + actual_cocoa.size.height);
+        let rel_x = bx - origin_x;
+        let rel_y = by - origin_y;
         let win_rect = CGRect {
-            origin: CGPoint { x: PAD_X, y: PAD_TOP },
+            origin: CGPoint { x: rel_x, y: rel_y },
             size: CGSize { width: bw, height: bh },
         };
 
@@ -616,10 +665,11 @@ impl HudController {
         let _: () = msg_send![inner, stroke];
 
         // 2. Top-left executive obsidian control capsule
-        let (badge_x, badge_y) = if by < 44.0 {
-            (PAD_X + 10.0, PAD_TOP + 8.0)
+        let usable_top = usable_top_for_point(bx + 20.0, by + 10.0, primary_h);
+        let (badge_x, badge_y) = if by - 33.0 < usable_top + 2.0 {
+            (rel_x + 12.0, rel_y + 42.0)
         } else {
-            (PAD_X + 6.0, 7.0)
+            (rel_x + 6.0, rel_y - 33.0)
         };
         Self::draw_badge_pill(track, badge_x, badge_y, alpha, t_sec, (ar, ag, ab), rank, total_active);
 
@@ -699,7 +749,7 @@ impl HudController {
         if let (Some(cx_g), Some(cy_g)) = (track.cursor_x, track.cursor_y) {
             let cx = cx_g - origin_x;
             let cy = cy_g - origin_y;
-            Self::draw_simulated_cursor(track, cx, cy, alpha, now, t_sec, (ar, ag, ab));
+            Self::draw_simulated_cursor(track, cx, cy, rel_x, rel_y, alpha, now, t_sec, (ar, ag, ab));
         }
 
         let _: () = msg_send![class!(NSGraphicsContext), restoreGraphicsState];
@@ -834,10 +884,13 @@ impl HudController {
         let _: () = msg_send![attr_str, drawAtPoint: CGPoint { x: bx + 24.0, y: ty }];
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn draw_simulated_cursor(
         track: &AppOverlayTrack,
         cx: f64,
         cy: f64,
+        rel_x: f64,
+        rel_y: f64,
         alpha: f64,
         now: Instant,
         t_sec: f64,
@@ -937,13 +990,13 @@ impl HudController {
         let mut tag_x = cx + 12.5;
         let mut tag_y = cy + 13.5;
         if let Some(wb) = track.bounds {
-            let max_x = PAD_X + (wb.width as f64) - tag_w - 4.0;
-            let max_y = PAD_TOP + (wb.height as f64) - tag_h - 4.0;
+            let max_x = rel_x + (wb.width as f64) - tag_w - 4.0;
+            let max_y = rel_y + (wb.height as f64) - tag_h - 4.0;
             if tag_x > max_x {
-                tag_x = (cx - tag_w - 6.0).max(PAD_X + 4.0);
+                tag_x = (cx - tag_w - 6.0).max(rel_x + 4.0);
             }
             if tag_y > max_y {
-                tag_y = (cy - tag_h - 6.0).max(PAD_TOP + 4.0);
+                tag_y = (cy - tag_h - 6.0).max(rel_y + 4.0);
             }
         }
         let tag_r = CGRect {
@@ -988,6 +1041,15 @@ impl HudController {
     }
 }
 
+extern "C" fn window_constrain_frame_rect(
+    _this: &Object,
+    _cmd: Sel,
+    frame_rect: CGRect,
+    _screen: *mut Object,
+) -> CGRect {
+    frame_rect
+}
+
 extern "C" fn view_is_flipped(_this: &Object, _cmd: Sel) -> BOOL {
     YES
 }
@@ -1013,7 +1075,20 @@ extern "C" fn timer_tick(this: &Object, _cmd: Sel, _timer: *mut Object) {
     }
 }
 
-fn register_hud_classes() -> (*const Class, *const Class) {
+fn register_hud_classes() -> (*const Class, *const Class, *const Class) {
+    let window_cls = if let Some(c) = Class::get("CuaOverlayWindow") {
+        c as *const Class
+    } else {
+        let mut decl = ClassDecl::new("CuaOverlayWindow", class!(NSWindow)).expect("CuaOverlayWindow decl");
+        unsafe {
+            decl.add_method(
+                sel!(constrainFrameRect:toScreen:),
+                window_constrain_frame_rect as extern "C" fn(&Object, Sel, CGRect, *mut Object) -> CGRect,
+            );
+        }
+        decl.register() as *const Class
+    };
+
     let view_cls = if let Some(c) = Class::get("CuaOverlayView") {
         c as *const Class
     } else {
@@ -1038,7 +1113,7 @@ fn register_hud_classes() -> (*const Class, *const Class) {
         decl.register() as *const Class
     };
 
-    (view_cls, timer_cls)
+    (window_cls, view_cls, timer_cls)
 }
 
 pub fn run_hud_daemon(host: &str, port: u16) -> Result<(), String> {
@@ -1055,7 +1130,7 @@ pub fn run_hud_daemon(host: &str, port: u16) -> Result<(), String> {
     }
 
     let _pool = AutoReleasePool::new();
-    let (view_cls, timer_cls) = register_hud_classes();
+    let (window_cls, view_cls, timer_cls) = register_hud_classes();
 
     let now = Instant::now();
     let ctrl_box = Box::new(HudController {
@@ -1068,6 +1143,7 @@ pub fn run_hud_daemon(host: &str, port: u16) -> Result<(), String> {
         last_window_poll: now,
         should_quit: false,
         view_class: view_cls,
+        window_class: window_cls,
     });
     let ctrl_ptr = Box::into_raw(ctrl_box) as *mut c_void;
 

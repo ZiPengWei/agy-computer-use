@@ -128,6 +128,7 @@ jobs:
           - **免截图极速定位 & 零抢占后台协同**：内置原生控件树检查（macOS `AXUIElement` / Windows `EnumChildWindows`）、系统原生离线中英文 OCR（Apple `Vision.framework` / WinRT `OcrEngine`）、Z 轴跟随 60 FPS 多应用 HUD 与内嵌持久化 Rhai 脚本沙箱。
           - **画板与白板绘图增强套件**：支持空白画布逻辑坐标网格标尺（`annotate_grid` / `grid_step`）、`desktop_draw` 多点连续折线/Catmull-Rom 平滑曲线/几何图形/矢量框选拖拽，以及 `Shift` / `Alt` / `Space` / `Cmd` 修饰键伴随拖拽与滚轮缩放。
           - **插件内置可视化控制台与一键热升级**：提供 Antigravity 侧边栏 / 右侧面板 `+` 入口（`ui://computer-use/dashboard.html`），支持可视化检查更新、一键原子热升级、权限检查与 HUD 启停控制。
+          - **丝滑直控套件（系统文件框 + 原生菜单 + 智能识应用）**：内置 `desktop_file_dialog`（一键驱动 macOS `NSOpenPanel` / Windows `#32770` 多选导入，零剪贴板/输入法干扰）、`desktop_menu`（50ms 原生顶部菜单栏直达）与 `desktop_open_app`（智能穿透子目录与中文别名秒开 + 阻塞弹窗自动预警）。
 
           ### 快速安装
           - 下载下方 `computer-use-plugin.zip` 解压后：
@@ -143,6 +144,7 @@ jobs:
           - **Zero-Screenshot Grounding & Non-Intrusive Background Control**: Native accessibility UI trees (macOS `AXUIElement` / Windows `EnumChildWindows`), OS offline Chinese/English OCR (Apple `Vision.framework` / WinRT `OcrEngine`), Z-ordered 60 FPS multi-app HUD, and embedded persistent Rhai scripting.
           - **Canvas & Whiteboard Drawing Suite**: Logical-coordinate ruler grid overlay (`annotate_grid` / `grid_step`), `desktop_draw` zero-bow polylines / Catmull-Rom smooth curves / geometric shapes / `drag_box`, and modifier-held drags & wheel zoom (`Shift`, `Alt`, `Space`, `Cmd`/`Ctrl`).
           - **Built-In Visual Dashboard & One-Click Hot Self-Upgrade**: Native Antigravity MCP App control panel (`ui://computer-use/dashboard.html`) accessible from the sidebar & side-pane `+` menu with one-click update checks, atomic hot self-upgrade, OS permissions status, and HUD controls.
+          - **Smooth Control Suite (File Dialog + Native Menu + Smart App Discovery)**: First-class `desktop_file_dialog` (one-step macOS `NSOpenPanel` & Windows `#32770` multi-file selection without clipboard/IME issues), `desktop_menu` (50ms native menu bar execution), and `desktop_open_app` (subfolder/Chinese alias discovery + blocking popup alerts).
 
           ### Quick Install
           - Download and extract `computer-use-plugin.zip` below:

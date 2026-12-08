@@ -107,6 +107,63 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "desktop_open_app",
+            "description": "Smartly resolve and launch a desktop app by Chinese/English name, alias, bundle ID, or path (automatically searches subfolders like /Applications/<folder>/*.app and Start Menu shortcuts) and immediately report its main window plus any front blocking startup popups.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string", "description": "App name, Chinese alias (e.g. '剪映', '微信', '钉钉'), bundle ID, .app/.exe path, or URL." },
+                    "background": { "type": "boolean", "description": "Launch silently in background without stealing focus or popping window to top (default true). Only set false if the user explicitly asks to bring the app to the front." },
+                    "wait_seconds": { "type": "number", "description": "Seconds to wait for the app window to appear (default 3.5)." }
+                },
+                "required": ["app"]
+            }
+        },
+        {
+            "name": "desktop_menu",
+            "description": "List or click native OS top menu bar items (macOS AXMenuBar / Windows Win32 HMENU) in ~50ms with zero coordinates and zero physical mouse movement. Preferred over clicking custom Qt/CEF/canvas buttons for File/Edit actions like ['文件', '新建草稿'] or ['文件', '导入'].",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string", "description": "Target application name, alias, bundle ID, or numeric window_id." },
+                    "action": { "type": "string", "enum": ["click", "list"], "description": "'click' (default when 'path' is provided) or 'list' (list available menu paths and enabled states)." },
+                    "path": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Ordered menu path segments, e.g. ['文件', '新建草稿'] or ['文件|File', '导入|Import']. Trailing '...'/'…' and shortcuts are ignored automatically."
+                    },
+                    "activate": { "type": "boolean", "description": "Bring app to foreground before clicking menu (default false — KEEP FALSE so windows never pop to the top unless the user explicitly asks to bring the app forward)." }
+                },
+                "required": ["app"]
+            }
+        },
+        {
+            "name": "desktop_file_dialog",
+            "description": "Deterministically drive native OS Open/Import/Save file dialogs (macOS NSOpenPanel/NSSavePanel AXSheet & Windows #32770) in ONE call without touching the physical mouse, clipboard, or IME. Supports selecting one or multiple files by explicit paths or by directory + extensions filter, plus Save-As filenames.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "app": { "type": "string", "description": "Target host application name or window_id whose file dialog is open." },
+                    "paths": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Explicit file/folder paths (supports '~')."
+                    },
+                    "directory": { "type": "string", "description": "Directory path (supports '~', e.g. '~/Desktop/上班'). When 'paths' is omitted, selects all matching files inside this directory." },
+                    "extensions": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional case-insensitive extension filter when using 'directory', e.g. ['mp4', 'mov']."
+                    },
+                    "select_folder": { "type": "boolean", "description": "Select/confirm the directory itself instead of files inside it (default false)." },
+                    "save_as": { "type": "string", "description": "Optional filename to enter into Save-As file panels." },
+                    "confirm": { "type": "boolean", "description": "Automatically click the confirm button ('导入'/'打开'/'保存'/'Open'/'Import') after selecting (default true)." },
+                    "confirm_label": { "type": "string", "description": "Optional explicit confirm button title override." }
+                },
+                "required": ["app"]
+            }
+        },
+        {
             "name": "desktop_inspect_ui",
             "description": "Zero-screenshot native accessibility/UI-tree inspection of a target application window (returns numbered controls [1][2]... with roles, labels, and coordinates; optional native offline OCR).",
             "inputSchema": {
@@ -115,7 +172,7 @@ fn tool_definitions() -> Value {
                     "app": { "type": "string", "description": "Application name, window title substring, or numeric window_id." },
                     "max_elements": { "type": "integer", "description": "Maximum UI elements to return (default 80)." },
                     "include_static_text": { "type": "boolean", "description": "Include static text labels in UI tree (default false)." },
-                    "include_ocr": { "type": "boolean", "description": "Also run native offline OCR (macOS Vision / Windows WinRT) on the window (default false)." }
+                    "include_ocr": { "type": "boolean", "description": "Force native offline OCR even when AX controls are already returned (default false — leave false on first call because OCR runs automatically when AX returns 0 elements)." }
                 },
                 "required": ["app"]
             }
@@ -143,12 +200,13 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "app": { "type": "string", "description": "Target application name, title substring, or numeric window_id." },
                     "query": { "type": "string", "description": "Text or label to click (supports '|' alternatives)." },
-                    "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default 'left')." },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default 'left'). Note: 'right' is blocked on background apps so OS Topmost context menus never float above the user's active window; use desktop_menu or hotkey instead." },
                     "clicks": { "type": "integer", "description": "Click count (default 1; 2 for double-click)." },
                     "occurrence": { "type": "integer", "description": "0-based match index when multiple matches exist (default 0)." },
                     "match_mode": { "type": "string", "enum": ["contains", "exact"], "description": "Match mode (default 'contains')." },
                     "fuzzy": { "type": "boolean", "description": "Allow fuzzy matching fallback (default true)." },
                     "use_ocr": { "type": "boolean", "description": "Allow native offline OCR fallback (default true)." },
+                    "activate_first": { "type": "boolean", "description": "Bring target app to foreground before clicking (default false — KEEP FALSE so windows never pop to the top unless the user explicitly asks to raise the window)." },
                     "show_hud": { "type": "boolean", "description": "Show Z-ordered window HUD & simulated cursor (default true)." }
                 },
                 "required": ["app", "query"]
@@ -204,8 +262,17 @@ fn tool_definitions() -> Value {
                     "app": { "type": "string", "description": "Target app name / window title (coordinates are window-local logical px). Recommended so background events target the window directly without touching the physical mouse." },
                     "shape": {
                         "type": "string",
-                        "enum": ["path", "line", "rect", "rounded_rect", "circle", "ellipse", "arrow", "drag_box"],
-                        "description": "Drawing primitive (default 'path'). Use 'drag_box' when a design app's Rectangle/Ellipse/Frame tool expects a diagonal drag."
+                        "enum": ["path", "line", "rect", "rounded_rect", "circle", "ellipse", "arrow", "drag_box", "batch"],
+                        "description": "Drawing primitive (default 'path', or 'batch' when 'items'/'strokes' is provided). Use 'drag_box' when a design app's Rectangle/Ellipse/Frame tool expects a diagonal drag."
+                    },
+                    "items": {
+                        "type": "array",
+                        "description": "Optional multi-shape/multi-stroke batch array drawn in ONE call (e.g. [{\"shape\":\"circle\",\"cx\":300,\"cy\":250,\"radius\":40}, {\"shape\":\"path\",\"points\":[[100,200],[200,240]],\"smooth_curve\":true}]). Preferred for complex scenes to avoid dozens of round-trips.",
+                        "items": { "type": "object" }
+                    },
+                    "strokes": {
+                        "type": "array",
+                        "description": "Optional shorthand array of raw waypoint arrays [[[x,y], ...], ...] drawn sequentially in ONE call."
                     },
                     "points": {
                         "type": "array",
@@ -232,7 +299,7 @@ fn tool_definitions() -> Value {
                         "description": "Optional keys held during the stroke (e.g. ['shift'], ['alt'], ['space']). Released automatically."
                     },
                     "duration": { "type": "number", "description": "Total stroke duration in seconds (default 0.35)." },
-                    "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default 'left')." },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default 'left'). Note: 'right' is blocked on background apps so OS Topmost context menus never float above the user's active window; use desktop_menu or hotkey instead." },
                     "show_hud": { "type": "boolean", "description": "Show Z-ordered HUD overlay and simulated cursor trail during drawing (default true)." }
                 }
             }
@@ -558,6 +625,132 @@ impl McpState {
                     serde_json::to_string_pretty(&wins).unwrap_or_default(),
                 )])
             }
+            "desktop_open_app" => {
+                let app = args
+                    .get("app")
+                    .and_then(Value::as_str)
+                    .ok_or("Missing required argument 'app'")?;
+                let background = args
+                    .get("background")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let wait_sec = args
+                    .get("wait_seconds")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(3.5);
+                let win = self.action_ctrl.open_app(app, background, wait_sec)?;
+                let blocking_popups = win
+                    .as_ref()
+                    .map(|w| self.action_ctrl.same_pid_front_modals(w))
+                    .unwrap_or_default();
+                let payload = json!({
+                    "launched": true,
+                    "query": app,
+                    "background": background,
+                    "window": win,
+                    "blocking_popups": blocking_popups
+                });
+                Ok(vec![text_content_block(
+                    serde_json::to_string_pretty(&payload).unwrap_or_default(),
+                )])
+            }
+            "desktop_menu" => {
+                let app = args
+                    .get("app")
+                    .and_then(Value::as_str)
+                    .ok_or("Missing required argument 'app'")?;
+                let path: Vec<String> = args
+                    .get("path")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or(if path.is_empty() { "list" } else { "click" });
+                let activate = args
+                    .get("activate")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+
+                if action.eq_ignore_ascii_case("list") {
+                    let menus = self.read_ctrl.list_menus(app)?;
+                    let payload = json!({
+                        "app": app,
+                        "count": menus.len(),
+                        "items": menus
+                    });
+                    Ok(vec![text_content_block(
+                        serde_json::to_string_pretty(&payload).unwrap_or_default(),
+                    )])
+                } else {
+                    if path.is_empty() {
+                        return Err("desktop_menu action='click' requires non-empty 'path' array".into());
+                    }
+                    let clicked = self.action_ctrl.click_menu(app, &path, activate)?;
+                    let payload = json!({
+                        "ok": true,
+                        "app": app,
+                        "clicked": clicked
+                    });
+                    Ok(vec![text_content_block(
+                        serde_json::to_string_pretty(&payload).unwrap_or_default(),
+                    )])
+                }
+            }
+            "desktop_file_dialog" => {
+                let app = args
+                    .get("app")
+                    .and_then(Value::as_str)
+                    .ok_or("Missing required argument 'app'")?;
+                let paths: Vec<String> = args
+                    .get("paths")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let directory = args.get("directory").and_then(Value::as_str);
+                let extensions: Vec<String> = args
+                    .get("extensions")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let select_folder = args
+                    .get("select_folder")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let save_as = args.get("save_as").and_then(Value::as_str);
+                let confirm = args
+                    .get("confirm")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let confirm_label = args.get("confirm_label").and_then(Value::as_str);
+
+                let res = self.action_ctrl.file_dialog(
+                    app,
+                    &paths,
+                    directory,
+                    &extensions,
+                    select_folder,
+                    save_as,
+                    confirm,
+                    confirm_label,
+                )?;
+                Ok(vec![text_content_block(
+                    serde_json::to_string_pretty(&res).unwrap_or_default(),
+                )])
+            }
             "desktop_inspect_ui" => {
                 let app = args
                     .get("app")
@@ -627,14 +820,18 @@ impl McpState {
                     .unwrap_or("contains");
                 let fuzzy = args.get("fuzzy").and_then(Value::as_bool).unwrap_or(true);
                 let use_ocr = args.get("use_ocr").and_then(Value::as_bool).unwrap_or(true);
+                let activate_first = args
+                    .get("activate_first")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let show_hud = args
                     .get("show_hud")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
 
                 self.action_ctrl.set_hud(show_hud);
-                let m = self.action_ctrl.click_text(
-                    app, query, button, clicks, occ, mode, fuzzy, use_ocr,
+                let m = self.action_ctrl.click_text_ex(
+                    app, query, button, clicks, occ, mode, fuzzy, use_ocr, activate_first,
                 )?;
                 Ok(vec![text_content_block(
                     serde_json::to_string_pretty(&m).unwrap_or_default(),
@@ -814,12 +1011,22 @@ impl McpState {
                 Ok(vec![text_content_block(meta_text), img_block])
             }
             "desktop_draw" => {
+                let default_shape = if args.get("items").is_some() || args.get("strokes").is_some() {
+                    "batch"
+                } else {
+                    "path"
+                };
                 let shape = args
                     .get("shape")
                     .and_then(Value::as_str)
-                    .unwrap_or("path");
+                    .unwrap_or(default_shape);
                 let strokes = generate_shape_strokes(shape, args)?;
-                let duration = args.get("duration").and_then(Value::as_f64).unwrap_or(0.35);
+                let default_dur = if strokes.len() > 1 {
+                    ((strokes.len() as f64) * 0.28).clamp(0.32, 10.0)
+                } else {
+                    0.32
+                };
+                let duration = args.get("duration").and_then(Value::as_f64).unwrap_or(default_dur);
                 let button = args.get("button").and_then(Value::as_str).unwrap_or("left");
                 let modifiers: Vec<String> = args
                     .get("modifiers")

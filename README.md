@@ -3,7 +3,7 @@
   <h1>Computer Use</h1>
   <p><strong>Antigravity（反重力）跨平台纯 Rust 零依赖本机桌面直控插件</strong></p>
   <p>无需 Python · 无需 Rust · 无浏览器沙盒隔离 · 零外部 API 依赖 · 原生支持 macOS 与 Windows</p>
-  <p>v2.3.0 | Pure Rust Native Binary | MIT License | Antigravity 2.0+ | macOS (arm64/x64) &amp; Windows (x64)</p>
+  <p>v2.4.0 | Pure Rust Native Binary | MIT License | Antigravity 2.0+ | macOS (arm64/x64) &amp; Windows (x64)</p>
   <p><strong>简体中文</strong> | <a href="README_EN.md">English</a></p>
   <p>
     <a href="#方式一发给-agent-一句话自动安装推荐">Agent 一键安装</a> |
@@ -37,11 +37,11 @@
 
 ```text
 请帮我安装 Computer Use 桌面直控插件：https://github.com/ZiPengWei/agy-computer-use 。
-请严格按以下步骤执行：
-1. 优先从最新 GitHub Release 下载 computer-use-plugin.zip 并解压到系统临时目录（若下载失败再浅克隆仓库；若当前目录已经是解压后的插件文件夹则直接使用当前目录），阅读 README.md 与 docs/INSTALL_AGENT.md。
-2. 按当前操作系统运行项目自带的零依赖安装脚本（macOS 执行 sh ./install.sh，Windows 执行 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1），自动安装对应平台的纯 Rust 原生二进制（无需 Python 或 Rust 环境）。
-3. 保留我现有的其他插件、账号配置和聊天记录，不要手动修改 config.json，也不要强制关闭或重启当前 Antigravity 客户端。
-4. 安装完成后运行已安装插件的 permissions 自检（macOS 若尚未授权则额外执行一次 --request 触发系统权限提示），清理临时目录，核对插件版本与权限状态后把结果和管理入口 [computer-use](customization://computer-use) 告诉我。
+请直接一步到位执行（无需额外调用 GitHub API 探路）：
+1. 直接从 `https://github.com/ZiPengWei/agy-computer-use/releases/latest/download/computer-use-plugin.zip` 下载安装包到系统临时目录并解压（若当前目录已有 `plugin.json` 则直接使用当前目录；若下载失败再浅克隆仓库）。
+2. 按当前操作系统运行项目自带的零依赖安装脚本（macOS 执行 `sh ./install.sh`，Windows 执行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`），自动部署对应平台的纯 Rust 原生二进制并热刷新 MCP 服务（无需 Python 或 Rust）。
+3. 保留我现有的其他插件、账号配置和聊天记录，不要手动修改 `config.json`，也不要强制关闭或重启当前 Antigravity 客户端。
+4. 运行已安装插件的 `permissions` 自检（macOS 若尚未授权再执行一次 `--request`），清理临时目录，汇报版本号、权限状态和管理入口 `[computer-use](customization://computer-use)`。
 ```
 
 #### 从本地已下载/解压的文件夹安装
@@ -87,13 +87,16 @@
 
 ## 核心能力与内置 MCP 工具
 
-安装并启用插件后，Antigravity 会自动加载内置技能 `computer-use` 与纯 Rust 原生本地 Stdio MCP 服务 `computer-use`（共 **13 个工具** + **侧边栏可视化控制台**）：
+安装并启用插件后，Antigravity 会自动加载内置技能 `computer-use` 与纯 Rust 原生本地 Stdio MCP 服务 `computer-use`（共 **16 个工具** + **侧边栏可视化控制台**）：
 
 | 工具名 | 作用说明 |
 | :--- | :--- |
 | `desktop_permissions` | 检查当前系统权限状态（macOS 支持 `request=true` 触发系统授权弹窗） |
 | `desktop_windows` | 列出当前屏幕上全部可见窗口的标题、所属应用、坐标边界以及前后 Z 轴层级（`z_index` / `occluded`） |
-| `desktop_inspect_ui` | **零图像 Token** 读取目标窗口原生控件树（`[1] Button "确定"`）及可选系统离线 OCR 文本行，无需截屏即可看清界面 |
+| `desktop_open_app` | **智能识应用秒开**：支持中文名/别名/Bundle ID 自动穿透子目录（如 `/Applications/设计/`）与 Windows 开始菜单秒开应用，并同步报告阻塞启动弹窗 |
+| `desktop_menu` | **原生顶部菜单栏直控（~50ms）**：直连 macOS `AXMenuBar` / Win32 `HMENU`，一步执行 `["文件", "新建草稿"]`、`["文件", "导入"]`，零坐标、绕过自绘按钮 |
+| `desktop_file_dialog` | **系统文件选择框一键直通**：一步驱动 macOS `NSOpenPanel`/`NSSavePanel` 与 Windows `#32770` 对话框，按目录/后缀精准多选并确认导入，零剪贴板、零输入法干扰 |
+| `desktop_inspect_ui` | **零图像 Token** 读取目标窗口原生控件树（优先穿透 `AXSheet` 模态面板并首行预警同进程阻塞弹窗）及可选系统离线 OCR 文本行 |
 | `desktop_find_text` | **零图像 Token** 混合搜索窗口文字（支持 `\|` 或查询）：先查控件树（~15ms），未命中自动调用系统离线中英文 OCR |
 | `desktop_click_text` | **零图像 Token** 一轮完成找字 + 后台无抢占点击（不移动用户物理鼠标、不抢前台焦点，带窗口内模拟 AI 光标） |
 | `desktop_wait_text` | **零图像 Token** 本地轮询等待指定文字出现（如 `"已完成\|失败"`） |

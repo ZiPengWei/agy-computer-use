@@ -113,5 +113,15 @@ for legacy in "$OLD_PLUGIN_DIR" "$OLD_SKILL_DIR" "$OLD_SKILL_DIR_2"; do
   fi
 done
 
-printf '%s\n' "Installed Antigravity plugin (Pure Rust v2.3.0, zero Python required) to: $TARGET_DIR"
+# Auto-trigger live MCP server reload in Antigravity if running inside an Antigravity session
+if [ -n "${ANTIGRAVITY_CSRF_TOKEN:-}" ] && command -v curl >/dev/null 2>&1; then
+  curl -sf --max-time 3 -X POST \
+    -H "Content-Type: application/json" \
+    -H "x-codeium-csrf-token: ${ANTIGRAVITY_CSRF_TOKEN}" \
+    -d '{"serverName": "computer-use_computer-use"}' \
+    "http://${ANTIGRAVITY_LS_ADDRESS:-localhost:5387}/exa.language_server_pb.LanguageServerService/RefreshMcpServers" \
+    >/dev/null 2>&1 && printf '%s\n' "Refreshed live Antigravity MCP server (computer-use_computer-use)." || true
+fi
+
+printf '%s\n' "Installed Antigravity plugin (Pure Rust v2.4.0, zero Python required) to: $TARGET_DIR"
 printf '%s\n' "Native binary: $TARGET_BIN"

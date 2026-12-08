@@ -3,7 +3,7 @@
   <h1>Computer Use</h1>
   <p><strong>Cross-Platform Pure-Rust Zero-Dependency Desktop Control Plugin for Antigravity</strong></p>
   <p>No Python · No Rust Required · No Browser Sandbox · Zero External API Keys · Native macOS &amp; Windows</p>
-  <p>v2.3.0 | Pure Rust Native Binary | MIT License | Antigravity 2.0+ | macOS (arm64/x64) &amp; Windows (x64)</p>
+  <p>v2.4.0 | Pure Rust Native Binary | MIT License | Antigravity 2.0+ | macOS (arm64/x64) &amp; Windows (x64)</p>
   <p><a href="README.md">简体中文</a> | <strong>English</strong></p>
   <p>
     <a href="#option-1-one-prompt-agent-auto-install-recommended">Agent Auto-Install</a> |
@@ -36,12 +36,11 @@ Copy and paste either prompt below directly into **Antigravity** (or any local c
 #### Install / Update Directly from GitHub
 
 ```text
-Please install the Computer Use desktop control plugin from https://github.com/ZiPengWei/agy-computer-use .
-Follow these exact steps:
-1. Download computer-use-plugin.zip from the latest GitHub Release into a temporary directory and extract it (fall back to shallow git clone if needed, or use the current directory if already inside the extracted plugin folder), then read README_EN.md and docs/INSTALL_AGENT_EN.md.
-2. Run the zero-dependency installer for my OS (`sh ./install.sh` on macOS, or `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1` on Windows) to install the precompiled Pure-Rust native binary (no Python or Rust required).
+Please install the Computer Use desktop control plugin from https://github.com/ZiPengWei/agy-computer-use in one fast pass (no extra GitHub API probing needed):
+1. Download `https://github.com/ZiPengWei/agy-computer-use/releases/latest/download/computer-use-plugin.zip` into a temp directory and extract it (or use the current directory if `plugin.json` is already here; fall back to shallow git clone only if download fails).
+2. Run the zero-dependency installer for my OS (`sh ./install.sh` on macOS, or `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1` on Windows) to install the precompiled Pure-Rust native binary and refresh the live MCP server (no Python or Rust required).
 3. Keep all my other plugins, account settings, and chat history intact. Do not hand-edit `config.json` and do not force-quit or restart the running Antigravity client.
-4. Verify the installed plugin by running its bundled `permissions` check (on macOS, also run `--request` once if permissions are not yet granted), remove any temporary directory, and report the installed version, permission status, and management link `[computer-use](customization://computer-use)`.
+4. Run the installed plugin's `permissions` check (on macOS, also run `--request` once if permissions are not yet granted), clean up the temp directory, and report the version, permission status, and management link `[computer-use](customization://computer-use)`.
 ```
 
 #### Install from an Extracted Local Folder
@@ -87,13 +86,16 @@ No client restart is needed. **Computer Use** appears immediately in the Antigra
 
 ## Built-in MCP Tools & Capabilities
 
-When enabled, the plugin exposes the `computer-use` skill and the Pure-Rust Stdio MCP server `computer-use` (**13 tools** + **Built-In Visual Control Panel**):
+When enabled, the plugin exposes the `computer-use` skill and the Pure-Rust Stdio MCP server `computer-use` (**16 tools** + **Built-In Visual Control Panel**):
 
 | Tool | Description |
 | :--- | :--- |
 | `desktop_permissions` | Check OS desktop capture & input permissions (supports `request=true` on macOS) |
 | `desktop_windows` | List visible on-screen windows (`window_id`, `owner`, `pid`, `title`, `bounds`, `z_index`, `occluded`) |
-| `desktop_inspect_ui` | **Zero image tokens**: inspect a window's native accessibility control tree (`[1] Button "OK"`) + optional offline OCR lines |
+| `desktop_open_app` | **Smart App Launch**: resolve & launch apps by Chinese/English alias or bundle ID (searches `/Applications/<subfolder>/*.app` & Windows Start Menu) and immediately report front blocking popups |
+| `desktop_menu` | **Native Menu Bar (~50ms)**: list or trigger macOS `AXMenuBar` / Win32 `HMENU` items (`["File", "Import"]`) directly with zero coordinates |
+| `desktop_file_dialog` | **One-Step File Dialog Driver**: deterministically drive macOS `NSOpenPanel`/`NSSavePanel` & Windows `#32770` dialogs (single/multi-file by paths or directory + extension filter, zero clipboard/IME interference) |
+| `desktop_inspect_ui` | **Zero image tokens**: inspect native accessibility control trees (prioritizing open `AXSheet` dialogs and flagging front blocking popups `[BLOCKING_MODAL_DETECTED]`) + optional offline OCR |
 | `desktop_find_text` | **Zero image tokens**: hybrid AX/UIA (~15ms) + native offline OCR text search (supports `\|` OR queries) |
 | `desktop_click_text` | **Zero image tokens**: locate UI text and click in the background in 1 round-trip (zero physical mouse hijack) |
 | `desktop_wait_text` | **Zero image tokens**: poll locally until target UI text appears |

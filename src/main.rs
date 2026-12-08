@@ -1,4 +1,5 @@
 #![allow(unexpected_cfgs)]
+#![recursion_limit = "256"]
 
 mod cli;
 mod controller;

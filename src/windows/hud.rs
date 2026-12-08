@@ -288,7 +288,11 @@ unsafe fn paint_overlay_hwnd(ov_hwnd: HWND, hdc: HDC, paint_rc: RECT) {
         format!("正在控制 · {}  |  {}", tr.app_name, tr.action)
     };
     let pill_w = ((label.chars().count() as i32) * 11 + 42).max(150);
-    let (px0, py0) = (PAD_X + 6, 9);
+    let (px0, py0) = if by < 36 {
+        (PAD_X + 12, PAD_TOP + 40)
+    } else {
+        (PAD_X + 6, 9)
+    };
     let pill_brush = CreateSolidBrush(0x001E_140F); // Deep obsidian (#0F141E)
     let pill_pen = CreatePen(PS_SOLID, 1, col);
     let op = SelectObject(hdc, pill_pen);

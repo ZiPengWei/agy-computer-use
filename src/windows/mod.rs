@@ -3,7 +3,9 @@ pub mod ocr;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::fs;
 use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, Once, OnceLock};
 use std::thread;
@@ -11,9 +13,13 @@ use std::time::{Duration, Instant};
 
 use image::RgbaImage;
 
-use crate::types::{ActiveApp, Bounds, Permissions, Point, ShellOutput, UiElement, WindowInfo};
+use crate::types::{
+    expand_app_aliases, menu_segment_matches, ActiveApp, Bounds, FileDialogResult, MenuItemInfo,
+    Permissions, Point, ShellOutput, UiElement, WindowInfo,
+};
 
 pub type HWND = isize;
+pub type HMENU = isize;
 pub type HDC = isize;
 pub type HBITMAP = isize;
 pub type HGDIOBJ = isize;
@@ -34,8 +40,15 @@ const KEYEVENTF_KEYUP: u32 = 0x0002;
 const KEYEVENTF_UNICODE: u32 = 0x0004;
 const INPUT_KEYBOARD: u32 = 1;
 
+const WM_SETTEXT: u32 = 0x000C;
 const WM_GETTEXT: u32 = 0x000D;
 const WM_GETTEXTLENGTH: u32 = 0x000E;
+const WM_COMMAND: u32 = 0x0111;
+const BM_CLICK: u32 = 0x00F5;
+const SW_RESTORE: i32 = 9;
+const MF_BYPOSITION: u32 = 0x0400;
+const MF_GRAYED: u32 = 0x0001;
+const MF_DISABLED: u32 = 0x0002;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
@@ -159,6 +172,22 @@ extern "system" {
     pub fn GetWindowRect(hwnd: HWND, lp_rect: *mut RECT) -> i32;
     fn GetWindowThreadProcessId(hwnd: HWND, lpdw_process_id: *mut u32) -> u32;
     fn GetForegroundWindow() -> HWND;
+    fn ShowWindow(hwnd: HWND, n_cmd_show: i32) -> i32;
+    fn SetForegroundWindow(hwnd: HWND) -> i32;
+    fn BringWindowToTop(hwnd: HWND) -> i32;
+    fn GetMenu(hwnd: HWND) -> HMENU;
+    fn GetSubMenu(hmenu: HMENU, n_pos: i32) -> HMENU;
+    fn GetMenuItemCount(hmenu: HMENU) -> i32;
+    fn GetMenuItemID(hmenu: HMENU, n_pos: i32) -> u32;
+    fn GetMenuState(hmenu: HMENU, u_id: u32, u_flags: u32) -> u32;
+    fn GetMenuStringW(
+        hmenu: HMENU,
+        u_id_item: u32,
+        lp_string: *mut u16,
+        cch_max: i32,
+        flags: u32,
+    ) -> i32;
+    fn GetDlgItem(h_dlg: HWND, n_id_dlg_item: i32) -> HWND;
     fn ScreenToClient(hwnd: HWND, lp_point: *mut POINT) -> i32;
     fn ChildWindowFromPointEx(hwnd_parent: HWND, pt: POINT, flags: u32) -> HWND;
     fn PostMessageW(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> i32;
@@ -196,6 +225,18 @@ extern "system" {
         lpbmi: *mut BITMAPINFO,
         usage: u32,
     ) -> i32;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: HWND,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
 }
 
 static DPI_INIT: Once = Once::new();
@@ -332,9 +373,24 @@ pub fn resolve_app_window_from_list(query: &str, wins: &[WindowInfo]) -> Option<
     if let Ok(wid) = qt.parse::<u64>() {
         return wins.iter().find(|w| w.window_id == wid).cloned();
     }
-    let ql = qt.to_lowercase();
+    let q_orig = qt.to_lowercase();
+    let candidates: Vec<String> = expand_app_aliases(qt)
+        .into_iter()
+        .map(|s| s.to_lowercase())
+        .collect();
+    if let Some(exact) = wins.iter().find(|w| {
+        let ol = w.owner.to_lowercase();
+        let tl = w.title.to_lowercase();
+        candidates.iter().any(|c| ol == *c || tl == *c)
+    }) {
+        return Some(exact.clone());
+    }
     wins.iter()
-        .find(|w| w.title.to_lowercase().contains(&ql) || w.owner.to_lowercase().contains(&ql))
+        .find(|w| {
+            let tl = w.title.to_lowercase();
+            let ol = w.owner.to_lowercase();
+            tl.contains(&q_orig) || ol.contains(&q_orig)
+        })
         .cloned()
 }
 
@@ -1038,19 +1094,87 @@ pub fn post_write_text(
     Ok(())
 }
 
+fn find_start_menu_shortcut(query: &str) -> Option<PathBuf> {
+    let aliases: Vec<String> = expand_app_aliases(query)
+        .into_iter()
+        .map(|s| s.to_lowercase())
+        .collect();
+    let mut roots = Vec::new();
+    if let Ok(pd) = std::env::var("ProgramData") {
+        roots.push(PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Ok(ad) = std::env::var("APPDATA") {
+        roots.push(PathBuf::from(ad).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    fn walk_lnk(dir: &Path, depth: usize, aliases: &[String]) -> Option<PathBuf> {
+        if depth > 3 || !dir.is_dir() {
+            return None;
+        }
+        let rd = fs::read_dir(dir).ok()?;
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some(hit) = walk_lnk(&p, depth + 1, aliases) {
+                    return Some(hit);
+                }
+            } else if p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("lnk"))
+                .unwrap_or(false)
+            {
+                let stem = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if aliases.iter().any(|a| !a.is_empty() && (stem == *a || stem.contains(a))) {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+    for r in roots {
+        if let Some(hit) = walk_lnk(&r, 0, &aliases) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
 pub fn open_app(app_name: &str, background: bool) -> Result<(), String> {
-    if background {
-        let _ = Command::new("cmd")
-            .args(["/c", "start", "/min", "", app_name])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("Failed to launch {app_name}: {e}"))?;
+    let trimmed = app_name.trim();
+    let launch_target = if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || Path::new(trimmed).exists()
+    {
+        trimmed.to_string()
+    } else if let Some(lnk) = find_start_menu_shortcut(trimmed) {
+        lnk.to_string_lossy().into_owned()
     } else {
+        trimmed.to_string()
+    };
+
+    let op_open: Vec<u16> = "open\0".encode_utf16().collect();
+    let target_w: Vec<u16> = launch_target
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let show_cmd = if background { 4 } else { 1 }; // SW_SHOWNOACTIVATE = 4, SW_SHOWNORMAL = 1
+    let rc = unsafe {
+        ShellExecuteW(
+            0,
+            op_open.as_ptr(),
+            target_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            show_cmd,
+        )
+    };
+    if rc <= 32 {
         let _ = Command::new("cmd")
-            .args(["/c", "start", "", app_name])
+            .args(["/c", "start", "", &launch_target])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1061,7 +1185,29 @@ pub fn open_app(app_name: &str, background: bool) -> Result<(), String> {
     Ok(())
 }
 
+pub fn activate_window_hwnd(window_id: u64) -> bool {
+    if window_id == 0 {
+        return false;
+    }
+    let hwnd = window_id as HWND;
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return false;
+        }
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd) != 0
+    }
+}
+
 pub fn activate_app(app_name: &str) -> Result<String, String> {
+    if let Some(win) = resolve_app_window(app_name, 0) {
+        if activate_window_hwnd(win.window_id) {
+            return Ok(format!("activated {} (hwnd={})", win.title, win.window_id));
+        }
+    }
     let safe = app_name.replace('\'', "''");
     let out = Command::new("powershell")
         .args([
@@ -1073,6 +1219,342 @@ pub fn activate_app(app_name: &str) -> Result<String, String> {
         .output()
         .map_err(|e| format!("AppActivate failed: {e}"))?;
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+pub fn list_menus(window_id: u64) -> Result<Vec<MenuItemInfo>, String> {
+    if window_id == 0 {
+        return Err("Cannot list menus: invalid window_id=0".into());
+    }
+    let mut out = Vec::new();
+    unsafe {
+        let hmenu = GetMenu(window_id as HWND);
+        if hmenu == 0 {
+            return Err("Window exposes no standard Win32 HMENU".into());
+        }
+        unsafe fn walk_hmenu(
+            hmenu: HMENU,
+            prefix: &mut Vec<String>,
+            depth: usize,
+            out: &mut Vec<MenuItemInfo>,
+        ) {
+            if hmenu == 0 || depth > 3 || out.len() >= 300 {
+                return;
+            }
+            let cnt = GetMenuItemCount(hmenu);
+            for pos in 0..cnt {
+                if out.len() >= 300 {
+                    break;
+                }
+                let mut buf = [0u16; 256];
+                let len = GetMenuStringW(
+                    hmenu,
+                    pos as u32,
+                    buf.as_mut_ptr(),
+                    buf.len() as i32,
+                    MF_BYPOSITION,
+                );
+                if len <= 0 {
+                    continue;
+                }
+                let raw = String::from_utf16_lossy(&buf[..len as usize]);
+                let mut parts = raw.splitn(2, '\t');
+                let label = parts.next().unwrap_or("").replace('&', "").trim().to_string();
+                let shortcut = parts.next().unwrap_or("").trim().to_string();
+                if label.is_empty() {
+                    continue;
+                }
+                let state = GetMenuState(hmenu, pos as u32, MF_BYPOSITION);
+                let enabled = (state & (MF_GRAYED | MF_DISABLED)) == 0;
+                prefix.push(label);
+                let sub = GetSubMenu(hmenu, pos);
+                if sub != 0 {
+                    walk_hmenu(sub, prefix, depth + 1, out);
+                } else {
+                    out.push(MenuItemInfo {
+                        path: prefix.clone(),
+                        enabled,
+                        shortcut,
+                    });
+                }
+                prefix.pop();
+            }
+        }
+        let mut prefix = Vec::new();
+        walk_hmenu(hmenu, &mut prefix, 0, &mut out);
+    }
+    Ok(out)
+}
+
+pub fn click_menu(window_id: u64, menu_path: &[String]) -> Result<String, String> {
+    if window_id == 0 {
+        return Err("Cannot click menu: invalid window_id=0".into());
+    }
+    if menu_path.is_empty() {
+        return Err("menu path must contain at least one item".into());
+    }
+    unsafe {
+        let mut hmenu = GetMenu(window_id as HWND);
+        if hmenu == 0 {
+            return Err("Window exposes no standard Win32 HMENU".into());
+        }
+        let mut matched = Vec::new();
+        let mut target_cmd_id: Option<u32> = None;
+
+        for (idx, seg) in menu_path.iter().enumerate() {
+            let cnt = GetMenuItemCount(hmenu);
+            let mut found_pos: Option<i32> = None;
+            let mut found_label = String::new();
+            for pos in 0..cnt {
+                let mut buf = [0u16; 256];
+                let len = GetMenuStringW(
+                    hmenu,
+                    pos as u32,
+                    buf.as_mut_ptr(),
+                    buf.len() as i32,
+                    MF_BYPOSITION,
+                );
+                if len <= 0 {
+                    continue;
+                }
+                let raw = String::from_utf16_lossy(&buf[..len as usize]);
+                if menu_segment_matches(&raw, seg) {
+                    found_pos = Some(pos);
+                    found_label = raw.split('\t').next().unwrap_or(&raw).replace('&', "").trim().to_string();
+                    break;
+                }
+            }
+            let pos = found_pos.ok_or_else(|| {
+                format!("Menu segment \"{seg}\" not found (matched: {:?})", matched)
+            })?;
+            matched.push(found_label);
+            if idx + 1 == menu_path.len() {
+                let state = GetMenuState(hmenu, pos as u32, MF_BYPOSITION);
+                if (state & (MF_GRAYED | MF_DISABLED)) != 0 {
+                    return Err(format!("Menu item \"{}\" is disabled", matched.join(" > ")));
+                }
+                let id = GetMenuItemID(hmenu, pos);
+                if id == u32::MAX {
+                    return Err(format!("Menu item \"{}\" has no command ID", matched.join(" > ")));
+                }
+                target_cmd_id = Some(id);
+            } else {
+                hmenu = GetSubMenu(hmenu, pos);
+                if hmenu == 0 {
+                    return Err(format!("Submenu not found under \"{}\"", matched.join(" > ")));
+                }
+            }
+        }
+        if let Some(cmd_id) = target_cmd_id {
+            PostMessageW(window_id as HWND, WM_COMMAND, (cmd_id as usize) & 0xFFFF, 0);
+            Ok(matched.join(" > "))
+        } else {
+            Err("Menu command ID could not be resolved".into())
+        }
+    }
+}
+
+fn class_name_w(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len > 0 {
+        String::from_utf16_lossy(&buf[..len as usize])
+    } else {
+        String::new()
+    }
+}
+
+fn find_win32_file_dialog(target_pid: u32) -> Option<HWND> {
+    struct DlgSearch {
+        pid: u32,
+        exact: HWND,
+        any_dlg: HWND,
+    }
+    extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+        unsafe {
+            let st = &mut *(lparam as *mut DlgSearch);
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let cls = class_name_w(hwnd);
+            if cls == "#32770" {
+                let mut wpid: u32 = 0;
+                GetWindowThreadProcessId(hwnd, &mut wpid);
+                if st.pid > 0 && wpid == st.pid {
+                    st.exact = hwnd;
+                    return 0;
+                }
+                if st.any_dlg == 0 {
+                    st.any_dlg = hwnd;
+                }
+            }
+            1
+        }
+    }
+    let mut st = DlgSearch {
+        pid: target_pid,
+        exact: 0,
+        any_dlg: 0,
+    };
+    unsafe {
+        EnumWindows(cb, &mut st as *mut DlgSearch as LPARAM);
+    }
+    if st.exact != 0 {
+        Some(st.exact)
+    } else if st.any_dlg != 0 {
+        Some(st.any_dlg)
+    } else {
+        None
+    }
+}
+
+fn set_edit_text_w(edit_hwnd: HWND, text: &str) {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    unsafe {
+        SendMessageW(edit_hwnd, WM_SETTEXT, 0, wide.as_ptr() as LPARAM);
+    }
+}
+
+fn find_filename_edit(dlg: HWND) -> Option<HWND> {
+    unsafe {
+        let mut h = GetDlgItem(dlg, 0x047C);
+        if h != 0 {
+            let cls = class_name_w(h);
+            if cls.eq_ignore_ascii_case("Edit") {
+                return Some(h);
+            }
+            // ComboBoxEx32 -> ComboBox -> Edit
+            struct EditFind {
+                found: HWND,
+            }
+            extern "system" fn find_cb(child: HWND, lp: LPARAM) -> i32 {
+                unsafe {
+                    let s = &mut *(lp as *mut EditFind);
+                    if class_name_w(child).eq_ignore_ascii_case("Edit") {
+                        s.found = child;
+                        return 0;
+                    }
+                    1
+                }
+            }
+            let mut ef = EditFind { found: 0 };
+            EnumChildWindows(h, find_cb, &mut ef as *mut EditFind as LPARAM);
+            if ef.found != 0 {
+                return Some(ef.found);
+            }
+        }
+        // Fallback: last visible Edit inside dialog
+        struct LastEdit {
+            found: HWND,
+        }
+        extern "system" fn last_cb(child: HWND, lp: LPARAM) -> i32 {
+            unsafe {
+                let s = &mut *(lp as *mut LastEdit);
+                if IsWindowVisible(child) != 0 && class_name_w(child).eq_ignore_ascii_case("Edit") {
+                    s.found = child;
+                }
+                1
+            }
+        }
+        let mut le = LastEdit { found: 0 };
+        EnumChildWindows(dlg, last_cb, &mut le as *mut LastEdit as LPARAM);
+        h = le.found;
+        if h != 0 { Some(h) } else { None }
+    }
+}
+
+pub fn drive_file_dialog(
+    target_pid: u32,
+    target_dir: &str,
+    basenames: &[String],
+    select_folder: bool,
+    save_as: &str,
+    confirm: bool,
+    confirm_label: Option<&str>,
+) -> Result<FileDialogResult, String> {
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    let mut dlg: Option<HWND> = None;
+    while Instant::now() < deadline {
+        dlg = find_win32_file_dialog(target_pid);
+        if dlg.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    let dlg = dlg.ok_or_else(|| "No Win32 #32770 file open/save dialog found.".to_string())?;
+    let edit = find_filename_edit(dlg)
+        .ok_or_else(|| "Could not find filename Edit control in Win32 file dialog.".to_string())?;
+
+    let ok_btn = unsafe { GetDlgItem(dlg, 1) };
+    let mut btn_label = if ok_btn != 0 {
+        window_text_w(ok_btn).replace('&', "")
+    } else {
+        confirm_label.unwrap_or("打开").to_string()
+    };
+    if btn_label.trim().is_empty() {
+        btn_label = "确定".to_string();
+    }
+
+    if select_folder || (!target_dir.is_empty() && basenames.is_empty() && save_as.is_empty()) {
+        set_edit_text_w(edit, target_dir);
+    } else if !save_as.is_empty() {
+        let full = if target_dir.is_empty() {
+            save_as.to_string()
+        } else {
+            Path::new(target_dir).join(save_as).to_string_lossy().into_owned()
+        };
+        set_edit_text_w(edit, &full);
+    } else if basenames.len() == 1 {
+        let full = if target_dir.is_empty() {
+            basenames[0].clone()
+        } else {
+            Path::new(target_dir).join(&basenames[0]).to_string_lossy().into_owned()
+        };
+        set_edit_text_w(edit, &full);
+    } else {
+        // Multi-file: navigate into target_dir first, then inject quoted basenames
+        if !target_dir.is_empty() {
+            set_edit_text_w(edit, target_dir);
+            unsafe {
+                if ok_btn != 0 {
+                    SendMessageW(ok_btn, BM_CLICK, 0, 0);
+                } else {
+                    PostMessageW(edit, WM_KEYDOWN, 0x0D, 0);
+                    PostMessageW(edit, WM_KEYUP, 0x0D, 0);
+                }
+            }
+            thread::sleep(Duration::from_millis(320));
+        }
+        let quoted: Vec<String> = basenames.iter().map(|b| format!("\"{b}\"")).collect();
+        set_edit_text_w(edit, &quoted.join(" "));
+    }
+
+    let mut confirmed = false;
+    if confirm {
+        thread::sleep(Duration::from_millis(80));
+        unsafe {
+            if ok_btn != 0 {
+                PostMessageW(ok_btn, BM_CLICK, 0, 0);
+                confirmed = true;
+            } else {
+                PostMessageW(edit, WM_KEYDOWN, 0x0D, 0);
+                PostMessageW(edit, WM_KEYUP, 0x0D, 0);
+                confirmed = true;
+            }
+        }
+    }
+
+    let selected_count = basenames.len();
+    Ok(FileDialogResult {
+        ok: true,
+        directory: target_dir.to_string(),
+        selected_files: basenames.to_vec(),
+        selected_count,
+        save_as: save_as.to_string(),
+        confirmed,
+        button_clicked: if confirmed { btn_label.clone() } else { String::new() },
+        message: format!("Win32 file dialog processed {selected_count} file(s), confirmed={confirmed}"),
+    })
 }
 
 pub fn quit_app(app_name: &str) -> Result<String, String> {

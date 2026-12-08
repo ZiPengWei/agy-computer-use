@@ -33,6 +33,9 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             "computer-use cli v{}\n\nSubcommands:\n  \
              permissions [--request]\n  \
              windows [--all]\n  \
+             open-app --app <NAME> [--bg]\n  \
+             menu --app <NAME> [--click \"文件>新建草稿\"] [--activate]\n  \
+             file-dialog --app <NAME> [--dir <DIR>] [--ext mp4,mov] [--file <PATH>] [--no-confirm]\n  \
              inspect --app <NAME> [--max N] [--static] [--ocr]\n  \
              find-text --app <NAME> --query <Q> [--exact] [--no-fuzzy] [--no-ocr]\n  \
              click-text --app <NAME> --query <Q> [--button left|right] [--clicks N] [--occurrence I] [--no-hud]\n  \
@@ -71,6 +74,62 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             let on_screen = !has_flag(rest, "--all");
             let wins = ctrl.list_windows(on_screen);
             println!("{}", serde_json::to_string_pretty(&wins).unwrap_or_default());
+            Ok(())
+        }
+        "open-app" => {
+            let app = arg_val(rest, "--app").ok_or("open-app requires --app <NAME>")?;
+            let bg = has_flag(rest, "--bg");
+            let ctrl = DesktopController::new(false);
+            let win = ctrl.open_app(app, bg, 3.5)?;
+            let popups = win
+                .as_ref()
+                .map(|w| ctrl.same_pid_front_modals(w))
+                .unwrap_or_default();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "launched": true,
+                    "query": app,
+                    "window": win,
+                    "blocking_popups": popups
+                }))
+                .unwrap_or_default()
+            );
+            Ok(())
+        }
+        "menu" => {
+            let app = arg_val(rest, "--app").ok_or("menu requires --app <NAME>")?;
+            let ctrl = DesktopController::new(false);
+            if let Some(click_spec) = arg_val(rest, "--click") {
+                let path: Vec<String> = click_spec
+                    .split('>')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let activate = has_flag(rest, "--activate");
+                let clicked = ctrl.click_menu(app, &path, activate)?;
+                println!("{}", json!({ "ok": true, "clicked": clicked }));
+            } else {
+                let items = ctrl.list_menus(app)?;
+                println!("{}", serde_json::to_string_pretty(&items).unwrap_or_default());
+            }
+            Ok(())
+        }
+        "file-dialog" => {
+            let app = arg_val(rest, "--app").ok_or("file-dialog requires --app <NAME>")?;
+            let dir = arg_val(rest, "--dir");
+            let exts: Vec<String> = arg_val(rest, "--ext")
+                .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())
+                .unwrap_or_default();
+            let paths: Vec<String> = arg_val(rest, "--file")
+                .map(|s| vec![s.to_string()])
+                .unwrap_or_default();
+            let save_as = arg_val(rest, "--save-as");
+            let confirm = !has_flag(rest, "--no-confirm");
+            let select_folder = has_flag(rest, "--select-folder");
+            let ctrl = DesktopController::new(false);
+            let res = ctrl.file_dialog(app, &paths, dir, &exts, select_folder, save_as, confirm, None)?;
+            println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
             Ok(())
         }
         "inspect" => {
@@ -447,7 +506,7 @@ fn run_live_verify() -> Result<(), String> {
     }
     println!("[PASS] Declarative desktop_batch verified ({} steps)", b_out.logs.len());
 
-    // 9. Built-in MCP App dashboard HTML & semver updater checks
+    // 9. Built-in MCP App dashboard HTML, semver updater, smart app discovery & native menu checks
     if DASHBOARD_HTML.len() < 10_000
         || DASHBOARD_HTML.len() > 2_000_000
         || !DASHBOARD_HTML.contains("ui/initialize")
@@ -461,6 +520,30 @@ fn run_live_verify() -> Result<(), String> {
         || updater::is_newer_version("2.10.0", "2.3.0")
     {
         return Err("Semver comparison logic check failed".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let p_menu_before = ctrl.physical_position();
+        let b_calc = crate::macos::resolve_installed_app_bundle("计算器");
+        let b_edit = crate::macos::resolve_installed_app_bundle("文本编辑");
+        if b_calc.is_none() || b_edit.is_none() {
+            return Err(format!(
+                "Smart Chinese app bundle resolution failed: calc={:?}, edit={:?}",
+                b_calc, b_edit
+            ));
+        }
+        let menus = calc.list_menus()?;
+        if menus.len() < 5 {
+            return Err(format!("Expected >=5 native AXMenuBar items on Calculator, got {}", menus.len()));
+        }
+        let p_menu_after = ctrl.physical_position();
+        if p_menu_before != p_menu_after {
+            return Err("Physical cursor moved during native menu enumeration!".into());
+        }
+        println!(
+            "[PASS] Smart alias app discovery (计算器/文本编辑) & native AXMenuBar ({} items, phys_delta=(0,0))",
+            menus.len()
+        );
     }
     println!(
         "[PASS] Built-in MCP App dashboard ({} bytes) & self-updater semver checks verified",

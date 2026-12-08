@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 use objc::runtime::{Object, BOOL};
 use objc::{class, msg_send, sel, sel_impl, Encode, Encoding};
 
-use crate::types::{Bounds, Point, UiElement, WindowInfo};
+use crate::types::{
+    expand_app_aliases, menu_segment_matches, Bounds, FileDialogResult, MenuItemInfo, Point,
+    UiElement, WindowInfo,
+};
 
 pub type CFTypeRef = *const c_void;
 pub type CFStringRef = *const c_void;
@@ -116,7 +119,12 @@ pub const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
 pub const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
 pub const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
 
+pub const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
 pub const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+pub const K_CG_MOUSE_EVENT_PRESSURE: u32 = 2;
+pub const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
+pub const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
+pub const K_CG_MOUSE_EVENT_WINDOW_NUMBER: u32 = 51;
 pub const K_CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER: u32 = 91;
 pub const K_CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_THAT_CAN_HANDLE: u32 = 92;
 pub const K_CG_SCROLL_EVENT_UNIT_LINE: u32 = 1;
@@ -126,9 +134,15 @@ pub const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 262_144;
 pub const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 524_288;
 pub const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 1_048_576;
 
+#[repr(C)]
+pub struct CFArrayCallBacks {
+    _private: [u8; 0],
+}
+
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     pub static kCFBooleanTrue: CFTypeRef;
+    pub static kCFTypeArrayCallBacks: CFArrayCallBacks;
     pub fn CFStringCreateWithBytes(
         alloc: CFTypeRef,
         bytes: *const u8,
@@ -142,10 +156,18 @@ extern "C" {
         buffer_size: isize,
         encoding: u32,
     ) -> bool;
+    pub fn CFArrayCreate(
+        allocator: CFTypeRef,
+        values: *const CFTypeRef,
+        num_values: isize,
+        call_backs: *const CFArrayCallBacks,
+    ) -> CFArrayRef;
     pub fn CFArrayGetCount(the_array: CFArrayRef) -> isize;
     pub fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: isize) -> CFTypeRef;
     pub fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: CFTypeRef) -> CFTypeRef;
     pub fn CFNumberGetValue(number: CFNumberRef, the_type: isize, value_ptr: *mut c_void) -> bool;
+    pub fn CFBooleanGetTypeID() -> usize;
+    pub fn CFBooleanGetValue(boolean: CFTypeRef) -> bool;
     pub fn CFGetTypeID(cf: CFTypeRef) -> usize;
     pub fn CFStringGetTypeID() -> usize;
     pub fn CFNumberGetTypeID() -> usize;
@@ -162,8 +184,11 @@ extern "C" {
     pub fn CGRequestScreenCaptureAccess() -> bool;
     pub fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFArrayRef;
     pub fn CGRectMakeWithDictionaryRepresentation(dict: CFDictionaryRef, rect: *mut CGRect) -> bool;
+    pub fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
     pub fn CGEventCreate(source: *const c_void) -> CGEventRef;
     pub fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
+    pub fn CGEventSetLocation(event: CGEventRef, location: CGPoint);
+    pub fn CGEventSetWindowLocation(event: CGEventRef, location: CGPoint);
     pub fn CGEventCreateMouseEvent(
         source: *const c_void,
         mouse_type: u32,
@@ -183,6 +208,7 @@ extern "C" {
         wheel2: i32,
     ) -> CGEventRef;
     pub fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+    pub fn CGEventSetDoubleValueField(event: CGEventRef, field: u32, value: f64);
     pub fn CGEventSetFlags(event: CGEventRef, flags: u64);
     pub fn CGEventKeyboardSetUnicodeString(
         event: CGEventRef,
@@ -209,6 +235,7 @@ extern "C" {
         value: CFTypeRef,
     ) -> i32;
     pub fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> i32;
+    pub fn AXUIElementCopyActionNames(element: AXUIElementRef, names: *mut CFArrayRef) -> i32;
     pub fn AXValueGetValue(value: CFTypeRef, the_type: i32, value_ptr: *mut c_void) -> bool;
     pub fn _AXUIElementGetWindow(element: AXUIElementRef, window_id: *mut u32) -> i32;
 }
@@ -451,7 +478,11 @@ pub fn resolve_app_window_from_list(query: &str, windows: &[WindowInfo]) -> Opti
         return windows.iter().find(|w| w.window_id == wid).cloned();
     }
 
-    let q = q_trim.to_lowercase();
+    let q_orig = q_trim.to_lowercase();
+    let q_candidates: Vec<String> = expand_app_aliases(q_trim)
+        .into_iter()
+        .map(|s| s.to_lowercase())
+        .collect();
     let mut pid_cache: HashMap<u32, HashSet<String>> = HashMap::new();
     let mut best: Option<WindowInfo> = None;
     let mut best_score = -1.0f64;
@@ -469,11 +500,13 @@ pub fn resolve_app_window_from_list(query: &str, windows: &[WindowInfo]) -> Opti
         let aliases = pid_cache
             .entry(w.pid)
             .or_insert_with(|| pid_app_aliases(w.pid));
-        let exact_owner = owner_l == q || aliases.contains(&q);
-        let partial_owner = owner_l.contains(&q)
-            || q.contains(&owner_l)
-            || aliases.iter().any(|a| !a.is_empty() && (a.contains(&q) || q.contains(a)));
-        let partial_title = title_l.contains(&q);
+        let exact_owner = q_candidates.iter().any(|q| owner_l == *q || aliases.contains(q));
+        let partial_owner = owner_l.contains(&q_orig)
+            || q_orig.contains(&owner_l)
+            || aliases
+                .iter()
+                .any(|a| !a.is_empty() && (a.contains(&q_orig) || q_orig.contains(a)));
+        let partial_title = title_l.contains(&q_orig);
 
         if !(exact_owner || partial_owner || partial_title) {
             continue;
@@ -564,6 +597,107 @@ unsafe fn ax_attr_rect(elem: AXUIElementRef) -> Option<(f64, f64, f64, f64)> {
         CFRelease(size_ref);
     }
     result
+}
+
+unsafe fn ax_attr_bool(elem: AXUIElementRef, attr: &str) -> Option<bool> {
+    let val = ax_copy_attr(elem, attr);
+    if val.is_null() {
+        return None;
+    }
+    let out = if CFGetTypeID(val) == CFBooleanGetTypeID() {
+        Some(CFBooleanGetValue(val))
+    } else {
+        None
+    };
+    CFRelease(val);
+    out
+}
+
+unsafe fn ax_has_action(elem: AXUIElementRef, target_action: &str) -> bool {
+    let mut names_ref: CFArrayRef = ptr::null();
+    if AXUIElementCopyActionNames(elem, &mut names_ref) != 0 || names_ref.is_null() {
+        return false;
+    }
+    let cnt = CFArrayGetCount(names_ref);
+    let mut found = false;
+    for i in 0..cnt {
+        let item = CFArrayGetValueAtIndex(names_ref, i);
+        if cfstr_to_string(item) == target_action {
+            found = true;
+            break;
+        }
+    }
+    CFRelease(names_ref);
+    found
+}
+
+unsafe fn extract_descendant_text(elem: AXUIElementRef, max_depth: usize) -> String {
+    unsafe fn walk_txt(el: AXUIElementRef, depth: usize, max_depth: usize, visited: &mut usize) -> String {
+        if el.is_null() || depth > max_depth || *visited >= 36 {
+            return String::new();
+        }
+        *visited += 1;
+        for attr in ["AXTitle", "AXDescription", "AXValue", "AXFilename"] {
+            let s = ax_attr_str(el, attr).trim().to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+        let ch_ref = ax_copy_attr(el, "AXChildren");
+        if ch_ref.is_null() {
+            return String::new();
+        }
+        let cnt = CFArrayGetCount(ch_ref).min(12);
+        let mut found = String::new();
+        for i in 0..cnt {
+            let ch = CFArrayGetValueAtIndex(ch_ref, i);
+            let t = walk_txt(ch, depth + 1, max_depth, visited);
+            if !t.is_empty() {
+                found = t;
+                break;
+            }
+        }
+        CFRelease(ch_ref);
+        found
+    }
+    let mut visited = 0usize;
+    walk_txt(elem, 0, max_depth, &mut visited)
+}
+
+pub fn activate_pid_window(pid: u32, window_id: u64, bounds: Option<Bounds>) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let _pool = AutoReleasePool::new();
+    let mut ok = false;
+    unsafe {
+        let app: *mut Object = msg_send![
+            class!(NSRunningApplication),
+            runningApplicationWithProcessIdentifier: pid as i32
+        ];
+        if !app.is_null() {
+            // NSApplicationActivateAllWindows (1) | NSApplicationActivateIgnoringOtherApps (2) = 3
+            let activated: BOOL = msg_send![app, activateWithOptions: 3usize];
+            if activated == objc::runtime::YES {
+                ok = true;
+            }
+        }
+        let ax_app = AXUIElementCreateApplication(pid as i32);
+        if !ax_app.is_null() {
+            if ax_set_attr(ax_app, "AXFrontmost", kCFBooleanTrue) == 0 {
+                ok = true;
+            }
+            let ax_win = find_ax_window(ax_app, window_id, bounds);
+            if !ax_win.is_null() {
+                let _ = ax_set_attr(ax_win, "AXMain", kCFBooleanTrue);
+                let _ = ax_perform(ax_win, "AXRaise");
+                CFRelease(ax_win);
+                ok = true;
+            }
+            CFRelease(ax_app);
+        }
+    }
+    ok
 }
 
 unsafe fn find_ax_window(
@@ -690,6 +824,58 @@ pub fn is_zero_ax_window(window_id: u64) -> bool {
     false
 }
 
+unsafe fn collect_ax_windows_with_overlays(
+    ax_app: AXUIElementRef,
+    pid: u32,
+    main_wid: u64,
+    bounds: Option<Bounds>,
+) -> (Vec<AXUIElementRef>, AXUIElementRef) {
+    let ax_win = find_ax_window(ax_app, main_wid, bounds);
+    let mut overlays: Vec<AXUIElementRef> = Vec::new();
+    let wins_ref = ax_copy_attr(ax_app, "AXWindows");
+    if wins_ref.is_null() {
+        return (overlays, ax_win);
+    }
+    let snap = pid_windows_snapshot(pid);
+    let main_pos = snap.iter().position(|(w, _)| *w == main_wid);
+    let main_area = bounds.map(|b| b.area().max(1.0)).unwrap_or(900_000.0);
+    let cnt = CFArrayGetCount(wins_ref);
+    for i in 0..cnt {
+        let el = CFArrayGetValueAtIndex(wins_ref, i);
+        if el.is_null() || el == ax_win {
+            continue;
+        }
+        let mut w_id: u32 = 0;
+        let has_wid = _AXUIElementGetWindow(el, &mut w_id) == 0 && w_id > 0;
+        if has_wid && (w_id as u64) == main_wid {
+            continue;
+        }
+        let subrole = ax_attr_str(el, "AXSubrole");
+        let title = ax_attr_str(el, "AXTitle");
+        let is_standard_doc_win = subrole == "AXStandardWindow" && !title.trim().is_empty();
+        if is_standard_doc_win {
+            continue;
+        }
+        let in_front_of_main = has_wid
+            && snap
+                .iter()
+                .position(|(w, _)| *w == (w_id as u64))
+                .map(|pos| pos < main_pos.unwrap_or(usize::MAX))
+                .unwrap_or(false);
+        let is_transient_panel = matches!(
+            subrole.as_str(),
+            "AXPopover" | "AXDialog" | "AXSystemDialog" | "AXFloatingWindow" | "AXSheet"
+        ) || ax_attr_rect(el)
+            .map(|(_, _, rw, rh)| rw >= 24.0 && rh >= 24.0 && (rw * rh) < main_area * 0.55)
+            .unwrap_or(false);
+        if in_front_of_main && is_transient_panel {
+            overlays.push(CFRetain(el));
+        }
+    }
+    CFRelease(wins_ref);
+    (overlays, ax_win)
+}
+
 pub fn ax_scan_window_elements(
     pid: u32,
     window_id: u64,
@@ -700,7 +886,7 @@ pub fn ax_scan_window_elements(
     if pid == 0 {
         return Vec::new();
     }
-    let mut collected: Vec<UiElement> = Vec::new();
+    let mut collected: Vec<(bool, UiElement)> = Vec::new();
     let mut seen_keys: HashSet<(String, String, i32, i32)> = HashSet::new();
     let mut interactive_count: usize = 0;
     let mut visited: usize = 0;
@@ -708,22 +894,28 @@ pub fn ax_scan_window_elements(
     unsafe {
         let ax_app = AXUIElementCreateApplication(pid as i32);
         if ax_app.is_null() {
-            return collected;
+            return Vec::new();
         }
-        let ax_win = find_ax_window(ax_app, window_id, Some(bounds));
-        if !ax_win.is_null() {
+        let (overlays, ax_win) =
+            collect_ax_windows_with_overlays(ax_app, pid, window_id, Some(bounds));
+        if !overlays.is_empty() || !ax_win.is_null() {
             struct WalkCtx<'a> {
                 bounds: Bounds,
                 win_area: f64,
                 include_static_text: bool,
-                collected: &'a mut Vec<UiElement>,
+                collected: &'a mut Vec<(bool, UiElement)>,
                 seen: &'a mut HashSet<(String, String, i32, i32)>,
                 interactive_count: &'a mut usize,
                 visited: &'a mut usize,
             }
 
-            unsafe fn walk(elem: AXUIElementRef, depth: usize, ctx: &mut WalkCtx<'_>) {
-                if *ctx.visited >= 800 || depth > 14 || elem.is_null() {
+            unsafe fn walk(
+                elem: AXUIElementRef,
+                depth: usize,
+                in_overlay: bool,
+                ctx: &mut WalkCtx<'_>,
+            ) {
+                if *ctx.visited >= 2500 || depth > 18 || elem.is_null() {
                     return;
                 }
                 *ctx.visited += 1;
@@ -739,7 +931,12 @@ pub fn ax_scan_window_elements(
                 let ww = ctx.bounds.width.max(1) as f64;
                 let wh = ctx.bounds.height.max(1) as f64;
 
-                if depth > 0 {
+                let is_overlay_node = in_overlay
+                    || matches!(
+                        raw_role.as_str(),
+                        "AXPopover" | "AXSheet" | "AXDialog" | "AXMenu"
+                    );
+                if depth > 0 && !is_overlay_node {
                     if let Some((rx, ry, rw, rh)) = rect {
                         if rw > 0.0 && rh > 0.0 {
                             if rx + rw < wx - 6.0
@@ -755,9 +952,14 @@ pub fn ax_scan_window_elements(
 
                 if depth > 0 {
                     if let Some((rx, ry, rw, rh)) = rect {
+                        let is_file_item = matches!(raw_role.as_str(), "AXGroup" | "AXImage")
+                            && rw <= 260.0
+                            && rh <= 220.0
+                            && ax_has_action(elem, "AXOpen");
                         let is_inter = is_actionable_role(&raw_role)
                             || is_editable_role(&raw_role)
-                            || raw_role == "AXSlider";
+                            || raw_role == "AXSlider"
+                            || is_file_item;
                         let is_static = ctx.include_static_text && raw_role == "AXStaticText";
                         if (is_inter || is_static) && rw >= 6.0 && rh >= 6.0 {
                             let area_ratio = (rw * rh) / ctx.win_area;
@@ -766,10 +968,11 @@ pub fn ax_scan_window_elements(
                                 let desc = ax_attr_str(elem, "AXDescription").trim().to_string();
                                 let val_raw = ax_attr_str(elem, "AXValue").trim().to_string();
                                 let val: String = val_raw.chars().take(100).collect();
-                                let placeholder = ax_attr_str(elem, "AXPlaceholderValue").trim().to_string();
+                                let placeholder =
+                                    ax_attr_str(elem, "AXPlaceholderValue").trim().to_string();
                                 let help_txt = ax_attr_str(elem, "AXHelp").trim().to_string();
 
-                                let label = if !title.is_empty() {
+                                let mut label = if !title.is_empty() {
                                     title
                                 } else if !desc.is_empty() {
                                     desc
@@ -783,6 +986,13 @@ pub fn ax_scan_window_elements(
                                     String::new()
                                 };
 
+                                if label.is_empty()
+                                    && (matches!(raw_role.as_str(), "AXRow" | "AXCell")
+                                        || is_file_item)
+                                {
+                                    label = extract_descendant_text(elem, 3);
+                                }
+
                                 if !label.is_empty()
                                     || !val.is_empty()
                                     || (is_inter && rw <= 120.0 && rh <= 80.0)
@@ -791,27 +1001,50 @@ pub fn ax_scan_window_elements(
                                     let gy = ry.round() as i32;
                                     let gw = rw.round() as i32;
                                     let gh = rh.round() as i32;
-                                    let lx = (gx - ctx.bounds.x).clamp(0, ctx.bounds.width.max(1) - 1);
-                                    let ly = (gy - ctx.bounds.y).clamp(0, ctx.bounds.height.max(1) - 1);
-                                    let lw = gw.clamp(1, (ctx.bounds.width - lx).max(1));
-                                    let lh = gh.clamp(1, (ctx.bounds.height - ly).max(1));
-                                    let short_role = short_role_name(&raw_role);
+                                    let lx = gx - ctx.bounds.x;
+                                    let ly = gy - ctx.bounds.y;
+                                    let lw = gw.max(1);
+                                    let lh = gh.max(1);
+                                    let short_role = if is_file_item {
+                                        "FileItem".to_string()
+                                    } else {
+                                        short_role_name(&raw_role)
+                                    };
                                     let key = (short_role.clone(), label.clone(), lx / 10, ly / 10);
                                     if ctx.seen.insert(key) {
                                         if is_inter {
                                             *ctx.interactive_count += 1;
                                         }
-                                        ctx.collected.push(UiElement {
-                                            id: 0,
-                                            role: short_role,
-                                            raw_role,
-                                            label,
-                                            value: val,
-                                            bounds: Bounds { x: lx, y: ly, width: lw, height: lh },
-                                            center: Point { x: lx + lw / 2, y: ly + lh / 2 },
-                                            screen_bounds: Bounds { x: gx, y: gy, width: gw, height: gh },
-                                            screen_center: Point { x: gx + gw / 2, y: gy + gh / 2 },
-                                        });
+                                        ctx.collected.push((
+                                            is_overlay_node,
+                                            UiElement {
+                                                id: 0,
+                                                role: short_role,
+                                                raw_role: raw_role.clone(),
+                                                label,
+                                                value: val,
+                                                bounds: Bounds {
+                                                    x: lx,
+                                                    y: ly,
+                                                    width: lw,
+                                                    height: lh,
+                                                },
+                                                center: Point {
+                                                    x: lx + lw / 2,
+                                                    y: ly + lh / 2,
+                                                },
+                                                screen_bounds: Bounds {
+                                                    x: gx,
+                                                    y: gy,
+                                                    width: gw,
+                                                    height: gh,
+                                                },
+                                                screen_center: Point {
+                                                    x: gx + gw / 2,
+                                                    y: gy + gh / 2,
+                                                },
+                                            },
+                                        ));
                                     }
                                 }
                             }
@@ -822,14 +1055,29 @@ pub fn ax_scan_window_elements(
                 let children_ref = ax_copy_attr(elem, "AXChildren");
                 if !children_ref.is_null() {
                     let cnt = CFArrayGetCount(children_ref);
+                    // Always prioritize AXPopover / AXSheet / AXDialog / AXMenu children at any depth
+                    let mut priority_children: Vec<AXUIElementRef> = Vec::new();
+                    let mut normal_children: Vec<AXUIElementRef> = Vec::new();
                     for i in 0..cnt {
-                        if *ctx.visited >= 800 {
+                        let ch = CFArrayGetValueAtIndex(children_ref, i);
+                        if ch.is_null() {
+                            continue;
+                        }
+                        let r = ax_attr_str(ch, "AXRole");
+                        if matches!(
+                            r.as_str(),
+                            "AXPopover" | "AXSheet" | "AXDialog" | "AXMenu"
+                        ) {
+                            priority_children.push(ch);
+                        } else {
+                            normal_children.push(ch);
+                        }
+                    }
+                    for ch in priority_children.into_iter().chain(normal_children) {
+                        if *ctx.visited >= 2500 {
                             break;
                         }
-                        let ch = CFArrayGetValueAtIndex(children_ref, i);
-                        if !ch.is_null() {
-                            walk(ch, depth + 1, ctx);
-                        }
+                        walk(ch, depth + 1, is_overlay_node, ctx);
                     }
                     CFRelease(children_ref);
                 }
@@ -844,8 +1092,18 @@ pub fn ax_scan_window_elements(
                 interactive_count: &mut interactive_count,
                 visited: &mut visited,
             };
-            walk(ax_win, 0, &mut ctx);
-            CFRelease(ax_win);
+            for &ov in &overlays {
+                walk(ov, 0, true, &mut ctx);
+            }
+            if !ax_win.is_null() {
+                walk(ax_win, 0, false, &mut ctx);
+            }
+            for ov in overlays {
+                CFRelease(ov);
+            }
+            if !ax_win.is_null() {
+                CFRelease(ax_win);
+            }
         }
         CFRelease(ax_app);
     }
@@ -861,12 +1119,16 @@ pub fn ax_scan_window_elements(
         }
     }
 
-    collected.sort_by_key(|e| (e.bounds.y / 14, e.bounds.x));
-    collected.truncate(max_elements.max(1));
-    for (idx, item) in collected.iter_mut().enumerate() {
+    collected.sort_by_key(|(is_ov, e)| (!*is_ov, e.bounds.y / 14, e.bounds.x));
+    let mut out: Vec<UiElement> = collected
+        .into_iter()
+        .take(max_elements.max(1))
+        .map(|(_, e)| e)
+        .collect();
+    for (idx, item) in out.iter_mut().enumerate() {
         item.id = idx + 1;
     }
-    collected
+    out
 }
 
 pub fn ax_click_in_window(
@@ -886,8 +1148,9 @@ pub fn ax_click_in_window(
         if ax_app.is_null() {
             return false;
         }
-        let ax_win = find_ax_window(ax_app, window_id, bounds);
-        if ax_win.is_null() {
+        let (overlays, ax_win) =
+            collect_ax_windows_with_overlays(ax_app, pid, window_id, bounds);
+        if overlays.is_empty() && ax_win.is_null() {
             CFRelease(ax_app);
             return false;
         }
@@ -901,12 +1164,24 @@ pub fn ax_click_in_window(
             visited: usize,
         }
 
-        unsafe fn walk_hit(elem: AXUIElementRef, chain: &mut Vec<AXUIElementRef>, depth: usize, st: &mut HitState) {
+        unsafe fn walk_hit(
+            elem: AXUIElementRef,
+            chain: &mut Vec<AXUIElementRef>,
+            depth: usize,
+            in_overlay: bool,
+            st: &mut HitState,
+        ) {
             if st.visited >= 600 || depth > 14 || elem.is_null() {
                 return;
             }
             st.visited += 1;
 
+            let raw_role = ax_attr_str(elem, "AXRole");
+            let next_overlay = in_overlay
+                || matches!(
+                    raw_role.as_str(),
+                    "AXPopover" | "AXSheet" | "AXDialog" | "AXMenu"
+                );
             let rect = ax_attr_rect(elem);
             let mut contains = false;
             let mut area = f64::INFINITY;
@@ -919,14 +1194,17 @@ pub fn ax_click_in_window(
                     {
                         contains = true;
                         area = rw * rh;
-                    } else if depth > 0 {
+                    } else if depth > 0 && !next_overlay {
                         return;
                     }
                 }
             }
 
             chain.push(elem);
-            if contains && (area < st.best_area - 1.0 || ((area - st.best_area).abs() <= 1.0 && depth > st.best_depth)) {
+            if contains
+                && (area < st.best_area - 1.0
+                    || ((area - st.best_area).abs() <= 1.0 && depth > st.best_depth))
+            {
                 for old in st.best_chain.drain(..) {
                     CFRelease(old);
                 }
@@ -944,7 +1222,7 @@ pub fn ax_click_in_window(
                     }
                     let ch = CFArrayGetValueAtIndex(children_ref, i);
                     if !ch.is_null() {
-                        walk_hit(ch, chain, depth + 1, st);
+                        walk_hit(ch, chain, depth + 1, next_overlay, st);
                     }
                 }
                 CFRelease(children_ref);
@@ -961,8 +1239,14 @@ pub fn ax_click_in_window(
             visited: 0,
         };
         let mut chain = Vec::new();
-        walk_hit(ax_win, &mut chain, 0, &mut st);
+        for &ov in &overlays {
+            walk_hit(ov, &mut chain, 0, true, &mut st);
+        }
+        if st.best_chain.is_empty() && !ax_win.is_null() {
+            walk_hit(ax_win, &mut chain, 0, false, &mut st);
+        }
 
+        let max_control_area = (bounds.map(|b| b.area()).unwrap_or(900_000.0) * 0.12).max(48_000.0);
         let mut ok = false;
         if !st.best_chain.is_empty() {
             let take_n = st.best_chain.len().min(5);
@@ -992,18 +1276,25 @@ pub fn ax_click_in_window(
                     }
                 }
             } else if btn == "left" {
+                // Only trigger AXPress on tightly-bounded genuine actionable controls;
+                // never swallow coordinate clicks on large canvas / layout containers.
                 let mut ordered: Vec<AXUIElementRef> = Vec::new();
                 for &el in &candidates {
-                    if is_actionable_role(&ax_attr_str(el, "AXRole")) {
-                        ordered.push(el);
-                    }
-                }
-                for &el in &candidates {
-                    if !ordered.contains(&el) {
-                        ordered.push(el);
+                    let role = ax_attr_str(el, "AXRole");
+                    if is_actionable_role(&role) {
+                        let within_control_size = ax_attr_rect(el)
+                            .map(|(_, _, rw, rh)| rw > 0.0 && rh > 0.0 && (rw * rh) <= max_control_area)
+                            .unwrap_or(false);
+                        if within_control_size {
+                            ordered.push(el);
+                        }
                     }
                 }
                 'outer: for &el in &ordered {
+                    if clicks >= 2 && ax_has_action(el, "AXOpen") && ax_perform(el, "AXOpen") == 0 {
+                        ok = true;
+                        break 'outer;
+                    }
                     let mut ok_any = false;
                     for i in 0..clicks.max(1) {
                         let mut rc = ax_perform(el, "AXPress");
@@ -1026,6 +1317,13 @@ pub fn ax_click_in_window(
                         ok = true;
                         break 'outer;
                     }
+                    if clicks == 1
+                        && ax_has_action(el, "AXOpen")
+                        && ax_set_attr(el, "AXSelected", kCFBooleanTrue) == 0
+                    {
+                        ok = true;
+                        break 'outer;
+                    }
                 }
                 if !ok && focused_editable {
                     ok = true;
@@ -1036,7 +1334,12 @@ pub fn ax_click_in_window(
         for el in st.best_chain {
             CFRelease(el);
         }
-        CFRelease(ax_win);
+        for ov in overlays {
+            CFRelease(ov);
+        }
+        if !ax_win.is_null() {
+            CFRelease(ax_win);
+        }
         CFRelease(ax_app);
         ok
     }
@@ -1158,9 +1461,189 @@ pub fn modifiers_to_cg_flags(modifiers: &[String]) -> u64 {
     flags
 }
 
+static PID_WINDOWS_CACHE: OnceLock<Mutex<HashMap<u32, (Instant, Vec<(u64, Bounds)>)>>> =
+    OnceLock::new();
+static LAST_MOUSE_BY_WIN: OnceLock<Mutex<HashMap<u64, (f64, f64)>>> = OnceLock::new();
+static ACTIVE_DRAG_TARGET: OnceLock<Mutex<HashMap<u32, (u64, Option<Bounds>)>>> = OnceLock::new();
+static BG_KEY_PRIMED_WIN: OnceLock<Mutex<HashMap<u32, (u32, Instant)>>> = OnceLock::new();
+
+unsafe fn ensure_background_key_window(
+    pid: u32,
+    eff_wid: u64,
+    eff_bounds: Option<Bounds>,
+    target_gx: Option<f64>,
+    target_gy: Option<f64>,
+) {
+    if pid == 0 || eff_wid == 0 {
+        return;
+    }
+    let front_pid = crate::macos::active_app().pid;
+    if front_pid == pid {
+        return;
+    }
+    let map = BG_KEY_PRIMED_WIN.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    let mut need_click_prime = true;
+    if let Ok(mut guard) = map.lock() {
+        if let Some(&(prev_front, ts)) = guard.get(&pid) {
+            if prev_front == front_pid {
+                if now.duration_since(ts) < Duration::from_millis(1500) {
+                    return;
+                }
+                need_click_prime = false;
+            }
+        }
+        guard.insert(pid, (front_pid, now));
+    }
+
+    let _pool = AutoReleasePool::new();
+    let ns_ev: *mut Object = msg_send![
+        class!(NSEvent),
+        otherEventWithType: 13usize
+        location: CGPoint { x: 0.0, y: 0.0 }
+        modifierFlags: 0usize
+        timestamp: 0.0f64
+        windowNumber: eff_wid as isize
+        context: ptr::null::<Object>()
+        subtype: 1isize
+        data1: 0isize
+        data2: 0isize
+    ];
+    if !ns_ev.is_null() {
+        let cg_ev: CGEventRef = msg_send![ns_ev, CGEvent];
+        if !cg_ev.is_null() {
+            CGEventPostToPid(pid as i32, cg_ev);
+        }
+    }
+
+    if need_click_prime {
+        if let Some(b) = eff_bounds.filter(|b| b.width >= 360 && b.height >= 260) {
+            let wx = 84.0;
+            let wy = 14.0;
+            let gx = (b.x as f64) + wx;
+            let gy = (b.y as f64) + wy;
+            let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE);
+            for etype in [K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_EVENT_LEFT_MOUSE_UP] {
+                let ev = CGEventCreateMouseEvent(src, etype, CGPoint { x: gx, y: gy }, K_CG_MOUSE_BUTTON_LEFT);
+                if !ev.is_null() {
+                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, 1);
+                    CGEventSetDoubleValueField(
+                        ev,
+                        K_CG_MOUSE_EVENT_PRESSURE,
+                        if etype == K_CG_EVENT_LEFT_MOUSE_DOWN { 1.0 } else { 0.0 },
+                    );
+                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_WINDOW_NUMBER, eff_wid as i64);
+                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER, eff_wid as i64);
+                    CGEventSetIntegerValueField(
+                        ev,
+                        K_CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_THAT_CAN_HANDLE,
+                        eff_wid as i64,
+                    );
+                    CGEventSetWindowLocation(ev, CGPoint { x: wx, y: wy });
+                    CGEventPostToPid(pid as i32, ev);
+                    CFRelease(ev as CFTypeRef);
+                }
+                if etype == K_CG_EVENT_LEFT_MOUSE_DOWN {
+                    thread::sleep(Duration::from_millis(4));
+                }
+            }
+            thread::sleep(Duration::from_millis(24));
+            if let (Some(tgx), Some(tgy)) = (target_gx, target_gy) {
+                let mv = CGEventCreateMouseEvent(
+                    src,
+                    K_CG_EVENT_MOUSE_MOVED,
+                    CGPoint { x: tgx, y: tgy },
+                    K_CG_MOUSE_BUTTON_LEFT,
+                );
+                if !mv.is_null() {
+                    CGEventSetIntegerValueField(mv, K_CG_MOUSE_EVENT_WINDOW_NUMBER, eff_wid as i64);
+                    CGEventSetIntegerValueField(mv, K_CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER, eff_wid as i64);
+                    CGEventSetIntegerValueField(
+                        mv,
+                        K_CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_THAT_CAN_HANDLE,
+                        eff_wid as i64,
+                    );
+                    CGEventSetWindowLocation(
+                        mv,
+                        CGPoint {
+                            x: tgx - (b.x as f64),
+                            y: tgy - (b.y as f64),
+                        },
+                    );
+                    CGEventPostToPid(pid as i32, mv);
+                    CFRelease(mv as CFTypeRef);
+                }
+                if let Ok(mut g) = LAST_MOUSE_BY_WIN.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+                    g.insert(eff_wid, (tgx, tgy));
+                }
+                thread::sleep(Duration::from_millis(6));
+            }
+            if !src.is_null() {
+                CFRelease(src as CFTypeRef);
+            }
+        } else {
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+}
+
+fn pid_windows_snapshot(pid: u32) -> Vec<(u64, Bounds)> {
+    if pid == 0 {
+        return Vec::new();
+    }
+    let cache = PID_WINDOWS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, wins)) = guard.get(&pid) {
+            if now.duration_since(*ts) < Duration::from_millis(80) {
+                return wins.clone();
+            }
+        }
+    }
+    let wins: Vec<(u64, Bounds)> = list_windows(true, 0)
+        .into_iter()
+        .filter(|w| w.pid == pid && w.bounds.width >= 24 && w.bounds.height >= 24)
+        .map(|w| (w.window_id, w.bounds))
+        .collect();
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(pid, (now, wins.clone()));
+    }
+    wins
+}
+
+pub fn pid_has_window_at(pid: u32, gx: f64, gy: f64) -> bool {
+    pid_windows_snapshot(pid)
+        .into_iter()
+        .any(|(_, b)| b.contains(gx, gy))
+}
+
+fn resolve_pid_window_for_event(
+    pid: u32,
+    default_wid: u64,
+    default_bounds: Option<Bounds>,
+    gx: f64,
+    gy: f64,
+) -> (u64, Option<Bounds>) {
+    let wins = pid_windows_snapshot(pid);
+    if let Some(&(wid, b)) = wins.iter().find(|(_, b)| b.contains(gx, gy)) {
+        return (wid, Some(b));
+    }
+    if default_bounds.is_some() {
+        return (default_wid, default_bounds);
+    }
+    if default_wid > 0 {
+        if let Some(&(_, b)) = wins.iter().find(|(w, _)| *w == default_wid) {
+            return (default_wid, Some(b));
+        }
+    }
+    (default_wid, default_bounds)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn post_mouse_to_pid(
     pid: u32,
     window_id: u64,
+    bounds: Option<Bounds>,
     event_type: u32,
     gx: f64,
     gy: f64,
@@ -1171,24 +1654,97 @@ pub fn post_mouse_to_pid(
     if pid == 0 {
         return;
     }
+    let is_down = matches!(
+        event_type,
+        K_CG_EVENT_LEFT_MOUSE_DOWN | K_CG_EVENT_RIGHT_MOUSE_DOWN | K_CG_EVENT_OTHER_MOUSE_DOWN
+    );
+    let is_drag = matches!(
+        event_type,
+        K_CG_EVENT_LEFT_MOUSE_DRAGGED | K_CG_EVENT_RIGHT_MOUSE_DRAGGED | K_CG_EVENT_OTHER_MOUSE_DRAGGED
+    );
+    let is_up = matches!(
+        event_type,
+        K_CG_EVENT_LEFT_MOUSE_UP | K_CG_EVENT_RIGHT_MOUSE_UP | K_CG_EVENT_OTHER_MOUSE_UP
+    );
+
+    let drag_map = ACTIVE_DRAG_TARGET.get_or_init(|| Mutex::new(HashMap::new()));
+    let (eff_wid, eff_bounds) = if is_down {
+        let resolved = resolve_pid_window_for_event(pid, window_id, bounds, gx, gy);
+        if let Ok(mut g) = drag_map.lock() {
+            g.insert(pid, resolved);
+        }
+        resolved
+    } else if is_drag {
+        let cached = drag_map.lock().ok().and_then(|g| g.get(&pid).copied());
+        cached.unwrap_or_else(|| resolve_pid_window_for_event(pid, window_id, bounds, gx, gy))
+    } else if is_up {
+        let cached = drag_map.lock().ok().and_then(|mut g| g.remove(&pid));
+        cached.unwrap_or_else(|| resolve_pid_window_for_event(pid, window_id, bounds, gx, gy))
+    } else {
+        resolve_pid_window_for_event(pid, window_id, bounds, gx, gy)
+    };
+
+    let (dx, dy) = {
+        let map = LAST_MOUSE_BY_WIN.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut g) = map.lock() {
+            let prev = g.insert(eff_wid, (gx, gy));
+            if let Some((px, py)) = prev {
+                ((gx - px).round() as i64, (gy - py).round() as i64)
+            } else {
+                (0, 0)
+            }
+        } else {
+            (0, 0)
+        }
+    };
+
+    let eff_click_state = if click_state > 0 {
+        click_state
+    } else if is_drag {
+        1
+    } else {
+        0
+    };
+    let pressure = if is_down || is_drag { 1.0 } else { 0.0 };
+
     unsafe {
-        let ev = CGEventCreateMouseEvent(ptr::null(), event_type, CGPoint { x: gx, y: gy }, cg_button);
+        if is_down && eff_wid > 0 {
+            ensure_background_key_window(pid, eff_wid, eff_bounds, Some(gx), Some(gy));
+        }
+        let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE);
+        let ev = CGEventCreateMouseEvent(src, event_type, CGPoint { x: gx, y: gy }, cg_button);
+        if !src.is_null() {
+            CFRelease(src as CFTypeRef);
+        }
         if ev.is_null() {
             return;
         }
         if flags != 0 {
             CGEventSetFlags(ev, flags);
         }
-        if click_state > 0 {
-            CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_state);
+        if eff_click_state > 0 {
+            CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, eff_click_state);
         }
-        if window_id > 0 {
-            CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER, window_id as i64);
+        CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, dx);
+        CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, dy);
+        CGEventSetDoubleValueField(ev, K_CG_MOUSE_EVENT_PRESSURE, pressure);
+        if eff_wid > 0 {
+            CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_WINDOW_NUMBER, eff_wid as i64);
+            CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER, eff_wid as i64);
             CGEventSetIntegerValueField(
                 ev,
                 K_CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_THAT_CAN_HANDLE,
-                window_id as i64,
+                eff_wid as i64,
             );
+            if let Some(b) = eff_bounds {
+                CGEventSetWindowLocation(
+                    ev,
+                    CGPoint {
+                        x: gx - (b.x as f64),
+                        y: gy - (b.y as f64),
+                    },
+                );
+            }
         }
         CGEventPostToPid(pid as i32, ev);
         CFRelease(ev as CFTypeRef);
@@ -1219,9 +1775,11 @@ pub fn post_physical_mouse(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn post_scroll_to_pid(
     pid: u32,
     window_id: u64,
+    bounds: Option<Bounds>,
     gx: f64,
     gy: f64,
     clicks: i32,
@@ -1231,18 +1789,52 @@ pub fn post_scroll_to_pid(
     if pid == 0 {
         return;
     }
-    post_mouse_to_pid(pid, window_id, K_CG_EVENT_MOUSE_MOVED, gx, gy, K_CG_MOUSE_BUTTON_LEFT, 0, flags);
+    let (eff_wid, eff_bounds) = resolve_pid_window_for_event(pid, window_id, bounds, gx, gy);
+    post_mouse_to_pid(
+        pid,
+        eff_wid,
+        eff_bounds,
+        K_CG_EVENT_MOUSE_MOVED,
+        gx,
+        gy,
+        K_CG_MOUSE_BUTTON_LEFT,
+        0,
+        flags,
+    );
     unsafe {
+        let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE);
         let ev = CGEventCreateScrollWheelEvent(
-            ptr::null(),
+            src,
             K_CG_SCROLL_EVENT_UNIT_LINE,
             2,
             clicks,
             horizontal,
         );
+        if !src.is_null() {
+            CFRelease(src as CFTypeRef);
+        }
         if !ev.is_null() {
+            CGEventSetLocation(ev, CGPoint { x: gx, y: gy });
             if flags != 0 {
                 CGEventSetFlags(ev, flags);
+            }
+            if eff_wid > 0 {
+                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_WINDOW_NUMBER, eff_wid as i64);
+                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER, eff_wid as i64);
+                CGEventSetIntegerValueField(
+                    ev,
+                    K_CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_THAT_CAN_HANDLE,
+                    eff_wid as i64,
+                );
+                if let Some(b) = eff_bounds {
+                    CGEventSetWindowLocation(
+                        ev,
+                        CGPoint {
+                            x: gx - (b.x as f64),
+                            y: gy - (b.y as f64),
+                        },
+                    );
+                }
             }
             CGEventPostToPid(pid as i32, ev);
             CFRelease(ev as CFTypeRef);
@@ -1357,6 +1949,912 @@ pub fn keycode_for_name(key: &str) -> Option<u16> {
         "f4" => Some(118), "end" => Some(119), "f2" => Some(120), "pagedown" | "pgdn" => Some(121),
         "f1" => Some(122), "left" => Some(123), "right" => Some(124), "down" => Some(125), "up" => Some(126),
         _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native Menu Bar Operations (AXMenuBar)
+// ---------------------------------------------------------------------------
+
+pub fn ax_list_menus(pid: u32) -> Result<Vec<MenuItemInfo>, String> {
+    if pid == 0 {
+        return Err("Cannot list menus: invalid pid=0".into());
+    }
+    let mut items = Vec::new();
+    unsafe {
+        let ax_app = AXUIElementCreateApplication(pid as i32);
+        if ax_app.is_null() {
+            return Err(format!("Failed to attach AXUIElement for pid={pid}"));
+        }
+        let menu_bar = ax_copy_attr(ax_app, "AXMenuBar");
+        if menu_bar.is_null() {
+            CFRelease(ax_app);
+            return Err("Application exposes no AXMenuBar".into());
+        }
+
+        unsafe fn walk_menu(
+            menu_el: AXUIElementRef,
+            prefix: &mut Vec<String>,
+            depth: usize,
+            out: &mut Vec<MenuItemInfo>,
+        ) {
+            if menu_el.is_null() || depth > 3 || out.len() >= 300 {
+                return;
+            }
+            let ch_ref = ax_copy_attr(menu_el, "AXChildren");
+            if ch_ref.is_null() {
+                return;
+            }
+            let cnt = CFArrayGetCount(ch_ref);
+            for i in 0..cnt {
+                if out.len() >= 300 {
+                    break;
+                }
+                let mi = CFArrayGetValueAtIndex(ch_ref, i);
+                if mi.is_null() {
+                    continue;
+                }
+                let title = ax_attr_str(mi, "AXTitle").trim().to_string();
+                if title.is_empty() {
+                    continue;
+                }
+                let enabled = ax_attr_bool(mi, "AXEnabled").unwrap_or(true);
+                let cmd_char = ax_attr_str(mi, "AXMenuItemCmdChar").trim().to_string();
+                prefix.push(title);
+
+                // Check for submenu child
+                let sub_ref = ax_copy_attr(mi, "AXChildren");
+                let mut has_submenu = false;
+                if !sub_ref.is_null() {
+                    let scnt = CFArrayGetCount(sub_ref);
+                    for j in 0..scnt {
+                        let sub = CFArrayGetValueAtIndex(sub_ref, j);
+                        if !sub.is_null() && ax_attr_str(sub, "AXRole") == "AXMenu" {
+                            has_submenu = true;
+                            walk_menu(sub, prefix, depth + 1, out);
+                        }
+                    }
+                    CFRelease(sub_ref);
+                }
+                if !has_submenu {
+                    out.push(MenuItemInfo {
+                        path: prefix.clone(),
+                        enabled,
+                        shortcut: cmd_char,
+                    });
+                }
+                prefix.pop();
+            }
+            CFRelease(ch_ref);
+        }
+
+        let top_ref = ax_copy_attr(menu_bar, "AXChildren");
+        if !top_ref.is_null() {
+            let cnt = CFArrayGetCount(top_ref);
+            for i in 0..cnt {
+                let mbi = CFArrayGetValueAtIndex(top_ref, i);
+                if mbi.is_null() {
+                    continue;
+                }
+                let mtitle = ax_attr_str(mbi, "AXTitle").trim().to_string();
+                if mtitle.is_empty() || mtitle == "Apple" || mtitle == "" {
+                    continue;
+                }
+                let sub_ref = ax_copy_attr(mbi, "AXChildren");
+                if !sub_ref.is_null() {
+                    let scnt = CFArrayGetCount(sub_ref);
+                    let mut prefix = vec![mtitle];
+                    for j in 0..scnt {
+                        let sub = CFArrayGetValueAtIndex(sub_ref, j);
+                        if !sub.is_null() && ax_attr_str(sub, "AXRole") == "AXMenu" {
+                            walk_menu(sub, &mut prefix, 1, &mut items);
+                        }
+                    }
+                    CFRelease(sub_ref);
+                }
+            }
+            CFRelease(top_ref);
+        }
+        CFRelease(menu_bar);
+        CFRelease(ax_app);
+    }
+    Ok(items)
+}
+
+pub fn ax_click_menu(pid: u32, menu_path: &[String]) -> Result<String, String> {
+    if pid == 0 {
+        return Err("Cannot click menu: invalid pid=0".into());
+    }
+    if menu_path.is_empty() {
+        return Err("menu path must contain at least one menu item name".into());
+    }
+    unsafe {
+        let ax_app = AXUIElementCreateApplication(pid as i32);
+        if ax_app.is_null() {
+            return Err(format!("Failed to attach AXUIElement for pid={pid}"));
+        }
+        let menu_bar = ax_copy_attr(ax_app, "AXMenuBar");
+        if menu_bar.is_null() {
+            CFRelease(ax_app);
+            return Err("Application exposes no AXMenuBar".into());
+        }
+
+        let mut current_container: AXUIElementRef = CFRetain(menu_bar);
+        let mut matched_titles: Vec<String> = Vec::new();
+        let mut target_item: AXUIElementRef = ptr::null();
+
+        for (seg_idx, seg) in menu_path.iter().enumerate() {
+            let ch_ref = ax_copy_attr(current_container, "AXChildren");
+            if ch_ref.is_null() {
+                CFRelease(current_container);
+                CFRelease(menu_bar);
+                CFRelease(ax_app);
+                return Err(format!("Menu container has no children at segment \"{seg}\""));
+            }
+            let cnt = CFArrayGetCount(ch_ref);
+            let mut found: AXUIElementRef = ptr::null();
+            let mut found_title = String::new();
+            for i in 0..cnt {
+                let el = CFArrayGetValueAtIndex(ch_ref, i);
+                if el.is_null() {
+                    continue;
+                }
+                let title = ax_attr_str(el, "AXTitle");
+                if menu_segment_matches(&title, seg) {
+                    found = CFRetain(el);
+                    found_title = title.trim().to_string();
+                    break;
+                }
+            }
+            CFRelease(ch_ref);
+
+            if found.is_null() {
+                CFRelease(current_container);
+                CFRelease(menu_bar);
+                CFRelease(ax_app);
+                return Err(format!(
+                    "Menu segment \"{seg}\" not found (matched so far: {:?})",
+                    matched_titles
+                ));
+            }
+            matched_titles.push(found_title);
+
+            if seg_idx + 1 == menu_path.len() {
+                target_item = found;
+                break;
+            }
+
+            // Descend into child AXMenu of the matched AXMenuBarItem / AXMenuItem
+            let sub_ref = ax_copy_attr(found, "AXChildren");
+            let mut next_menu: AXUIElementRef = ptr::null();
+            if !sub_ref.is_null() {
+                let scnt = CFArrayGetCount(sub_ref);
+                for j in 0..scnt {
+                    let sub = CFArrayGetValueAtIndex(sub_ref, j);
+                    if !sub.is_null() && ax_attr_str(sub, "AXRole") == "AXMenu" {
+                        next_menu = CFRetain(sub);
+                        break;
+                    }
+                }
+                CFRelease(sub_ref);
+            }
+            CFRelease(found);
+            CFRelease(current_container);
+            if next_menu.is_null() {
+                CFRelease(menu_bar);
+                CFRelease(ax_app);
+                return Err(format!("Submenu not found under \"{}\"", matched_titles.join(" > ")));
+            }
+            current_container = next_menu;
+        }
+
+        CFRelease(current_container);
+        CFRelease(menu_bar);
+
+        if target_item.is_null() {
+            CFRelease(ax_app);
+            return Err("Menu target could not be resolved".into());
+        }
+
+        let enabled = ax_attr_bool(target_item, "AXEnabled").unwrap_or(true);
+        if !enabled {
+            CFRelease(target_item);
+            CFRelease(ax_app);
+            return Err(format!(
+                "Menu item \"{}\" is currently disabled",
+                matched_titles.join(" > ")
+            ));
+        }
+
+        let rc = ax_perform(target_item, "AXPress");
+        CFRelease(target_item);
+        CFRelease(ax_app);
+
+        if rc != 0 {
+            return Err(format!(
+                "AXPress failed (code={rc}) on menu item \"{}\"",
+                matched_titles.join(" > ")
+            ));
+        }
+        Ok(matched_titles.join(" > "))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native Open / Import / Save File Dialog Automation (NSOpenPanel / NSSavePanel)
+// ---------------------------------------------------------------------------
+
+unsafe fn cf_array_from_elements(elems: &[AXUIElementRef]) -> CFArrayRef {
+    CFArrayCreate(
+        ptr::null(),
+        elems.as_ptr(),
+        elems.len() as isize,
+        &kCFTypeArrayCallBacks as *const CFArrayCallBacks,
+    )
+}
+
+unsafe fn find_descendants_by_role(
+    root: AXUIElementRef,
+    roles: &[&str],
+    max_depth: usize,
+    max_nodes: usize,
+) -> Vec<AXUIElementRef> {
+    let mut out = Vec::new();
+    let mut visited = 0usize;
+    unsafe fn walk(
+        el: AXUIElementRef,
+        roles: &[&str],
+        depth: usize,
+        max_depth: usize,
+        max_nodes: usize,
+        visited: &mut usize,
+        out: &mut Vec<AXUIElementRef>,
+    ) {
+        if el.is_null() || depth > max_depth || *visited >= max_nodes {
+            return;
+        }
+        *visited += 1;
+        let r = ax_attr_str(el, "AXRole");
+        if roles.iter().any(|&want| want == r) {
+            out.push(CFRetain(el));
+        }
+        let ch_ref = ax_copy_attr(el, "AXChildren");
+        if !ch_ref.is_null() {
+            let cnt = CFArrayGetCount(ch_ref);
+            for i in 0..cnt {
+                if *visited >= max_nodes {
+                    break;
+                }
+                let ch = CFArrayGetValueAtIndex(ch_ref, i);
+                walk(ch, roles, depth + 1, max_depth, max_nodes, visited, out);
+            }
+            CFRelease(ch_ref);
+        }
+    }
+    walk(root, roles, 0, max_depth, max_nodes, &mut visited, &mut out);
+    out
+}
+
+unsafe fn release_all(elems: Vec<AXUIElementRef>) {
+    for el in elems {
+        if !el.is_null() {
+            CFRelease(el);
+        }
+    }
+}
+
+unsafe fn find_file_panel_root(ax_app: AXUIElementRef, _window_id: u64) -> AXUIElementRef {
+    let wins_ref = ax_copy_attr(ax_app, "AXWindows");
+    if wins_ref.is_null() {
+        return ptr::null();
+    }
+    let cnt = CFArrayGetCount(wins_ref);
+    // Pass 1: Look for an AXSheet attached to any window of this app (e.g. Jianying/PS/Chrome import sheet)
+    for i in 0..cnt {
+        let w = CFArrayGetValueAtIndex(wins_ref, i);
+        if w.is_null() {
+            continue;
+        }
+        let sheets = find_descendants_by_role(w, &["AXSheet"], 2, 120);
+        if let Some(&first_sheet) = sheets.first() {
+            let retained = CFRetain(first_sheet);
+            release_all(sheets);
+            CFRelease(wins_ref);
+            return retained;
+        }
+        release_all(sheets);
+    }
+    // Pass 2: Look for a standalone NSOpenPanel / NSSavePanel window (e.g. TextEdit "打开" / "Open" panel)
+    for i in 0..cnt {
+        let w = CFArrayGetValueAtIndex(wins_ref, i);
+        if w.is_null() {
+            continue;
+        }
+        let splits = find_descendants_by_role(w, &["AXSplitGroup"], 4, 240);
+        let has_split = !splits.is_empty();
+        release_all(splits);
+        if !has_split {
+            continue;
+        }
+        let pops = find_descendants_by_role(w, &["AXPopUpButton"], 6, 360);
+        let has_pop = !pops.is_empty();
+        release_all(pops);
+        let confirm = find_confirm_button(w, None);
+        let has_confirm = !confirm.is_null();
+        if !confirm.is_null() {
+            CFRelease(confirm);
+        }
+        let subrole = ax_attr_str(w, "AXSubrole");
+        if has_pop || has_confirm || subrole == "AXDialog" {
+            let retained = CFRetain(w);
+            CFRelease(wins_ref);
+            return retained;
+        }
+    }
+    CFRelease(wins_ref);
+    ptr::null()
+}
+
+unsafe fn panel_current_folder_name(panel: AXUIElementRef) -> String {
+    let pops = find_descendants_by_role(panel, &["AXPopUpButton"], 5, 220);
+    let mut best = String::new();
+    for &p in &pops {
+        let v = ax_attr_str(p, "AXValue").trim().to_string();
+        if !v.is_empty() {
+            best = v;
+            break;
+        }
+        let t = ax_attr_str(p, "AXTitle").trim().to_string();
+        if !t.is_empty() {
+            best = t;
+            break;
+        }
+    }
+    release_all(pops);
+    best
+}
+
+fn filename_matches_target(item_text: &str, target_name: &str) -> bool {
+    let raw = item_text.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    // Strip macOS Finder/VoiceOver size suffix like "clip_01.txt、18 字节" or "clip_01.txt, 18 bytes"
+    let it = raw.split(['、', ',']).next().unwrap_or(raw).trim();
+    if it.eq_ignore_ascii_case(target_name) {
+        return true;
+    }
+    // macOS Finder/NSOpenPanel may hide filename extensions (e.g. "clip_01" for "clip_01.MP4")
+    if let Some(stem) = std::path::Path::new(target_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+    {
+        if !stem.is_empty() && it.eq_ignore_ascii_case(stem) {
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn find_goto_text_field(panel: AXUIElementRef) -> AXUIElementRef {
+    // On macOS 13–15+, Cmd+Shift+G opens either a child AXSheet or AXPopover/AXGroup containing an AXTextField / AXComboBox
+    let sub_sheets = find_descendants_by_role(panel, &["AXSheet", "AXPopover"], 3, 150);
+    for &sh in &sub_sheets {
+        if sh == panel {
+            continue;
+        }
+        let fields = find_descendants_by_role(sh, &["AXTextField", "AXComboBox"], 5, 160);
+        if let Some(&f) = fields.first() {
+            let ret = CFRetain(f);
+            release_all(fields);
+            release_all(sub_sheets);
+            return ret;
+        }
+        release_all(fields);
+    }
+    release_all(sub_sheets);
+
+    // Fallback: look for a focused AXTextField / AXComboBox inside panel (or its AXWindow)
+    let fields = find_descendants_by_role(panel, &["AXTextField", "AXComboBox"], 6, 300);
+    let mut fallback: AXUIElementRef = ptr::null();
+    for &f in &fields {
+        let subrole = ax_attr_str(f, "AXSubrole");
+        if subrole == "AXSearchField" {
+            continue;
+        }
+        if ax_attr_bool(f, "AXFocused") == Some(true) {
+            let ret = CFRetain(f);
+            release_all(fields);
+            return ret;
+        }
+        let desc = ax_attr_str(f, "AXDescription").to_lowercase();
+        let ph = ax_attr_str(f, "AXPlaceholderValue").to_lowercase();
+        if desc.contains("folder") || desc.contains("文件夹") || desc.contains("path") || ph.contains("文件夹") || ph.contains("folder") {
+            fallback = f;
+        }
+    }
+    let ret = if !fallback.is_null() {
+        CFRetain(fallback)
+    } else {
+        ptr::null()
+    };
+    release_all(fields);
+    ret
+}
+
+unsafe fn find_file_outline(panel: AXUIElementRef) -> AXUIElementRef {
+    // Distinguish main file-list AXOutline from the left sidebar AXOutline (sidebar sits on the far left and is narrow ~177px)
+    let outlines = find_descendants_by_role(panel, &["AXOutline"], 16, 2200);
+    let mut best: AXUIElementRef = ptr::null();
+    let mut best_w = 0.0f64;
+    let panel_x = ax_attr_rect(panel).map(|(x, _, _, _)| x).unwrap_or(0.0);
+    for &ol in &outlines {
+        if let Some((rx, _ry, rw, rh)) = ax_attr_rect(ol) {
+            let is_sidebar = (rx - panel_x) < 60.0 && rw < 260.0;
+            if !is_sidebar && rw >= 220.0 && rh >= 80.0 && rw > best_w {
+                best = ol;
+                best_w = rw;
+            }
+        }
+    }
+    let ret = if !best.is_null() {
+        CFRetain(best)
+    } else {
+        ptr::null()
+    };
+    release_all(outlines);
+    ret
+}
+
+unsafe fn find_file_icon_lists(panel: AXUIElementRef) -> (AXUIElementRef, AXUIElementRef) {
+    // Returns (outer_collection_list, inner_section_list) for NSOpenPanel Icon/Grid View
+    let lists = find_descendants_by_role(panel, &["AXList"], 16, 2200);
+    let mut best_section: AXUIElementRef = ptr::null();
+    let mut best_groups = 0isize;
+    for &lv in &lists {
+        let ch_ref = ax_copy_attr(lv, "AXChildren");
+        if ch_ref.is_null() {
+            continue;
+        }
+        let cnt = CFArrayGetCount(ch_ref);
+        let mut gcnt = 0isize;
+        for i in 0..cnt.min(60) {
+            let ch = CFArrayGetValueAtIndex(ch_ref, i);
+            if !ch.is_null() {
+                let r = ax_attr_str(ch, "AXRole");
+                if r == "AXGroup" || r == "AXImage" {
+                    gcnt += 1;
+                }
+            }
+        }
+        CFRelease(ch_ref);
+        if gcnt > best_groups {
+            best_groups = gcnt;
+            best_section = lv;
+        }
+    }
+    if best_section.is_null() {
+        release_all(lists);
+        return (ptr::null(), ptr::null());
+    }
+    let parent = ax_copy_attr(best_section, "AXParent");
+    let outer = if !parent.is_null() && ax_attr_str(parent, "AXRole") == "AXList" {
+        parent
+    } else {
+        if !parent.is_null() {
+            CFRelease(parent);
+        }
+        CFRetain(best_section)
+    };
+    let sec_ret = CFRetain(best_section);
+    release_all(lists);
+    (outer, sec_ret)
+}
+
+unsafe fn open_folder_by_name_in_panel(panel: AXUIElementRef, folder_name: &str) -> bool {
+    // Try icon view AXGroup / AXImage first
+    let items = find_descendants_by_role(panel, &["AXGroup", "AXRow"], 10, 900);
+    let mut opened = false;
+    for &it in &items {
+        let txt = extract_descendant_text(it, 3);
+        if filename_matches_target(&txt, folder_name) {
+            if ax_has_action(it, "AXOpen") && ax_perform(it, "AXOpen") == 0 {
+                opened = true;
+                break;
+            }
+            // Check child AXImage with AXOpen
+            let imgs = find_descendants_by_role(it, &["AXImage"], 2, 16);
+            for &im in &imgs {
+                if ax_has_action(im, "AXOpen") && ax_perform(im, "AXOpen") == 0 {
+                    opened = true;
+                    break;
+                }
+            }
+            release_all(imgs);
+            if opened {
+                break;
+            }
+        }
+    }
+    release_all(items);
+    opened
+}
+
+fn send_panel_key_to_pid(pid: u32, keycode: u16, flags: u64) {
+    post_key_to_pid(pid, keycode, true, flags, None);
+    thread::sleep(Duration::from_millis(18));
+    post_key_to_pid(pid, keycode, false, flags, None);
+}
+
+unsafe fn find_confirm_button(panel: AXUIElementRef, confirm_label: Option<&str>) -> AXUIElementRef {
+    let btns = find_descendants_by_role(panel, &["AXButton"], 6, 400);
+    if let Some(lbl) = confirm_label {
+        for &b in &btns {
+            let t = ax_attr_str(b, "AXTitle");
+            if menu_segment_matches(&t, lbl) {
+                let ret = CFRetain(b);
+                release_all(btns);
+                return ret;
+            }
+        }
+    }
+    // Check AXDefaultButton attribute directly on panel first
+    let def_btn = ax_copy_attr(panel, "AXDefaultButton");
+    if !def_btn.is_null() {
+        release_all(btns);
+        return def_btn;
+    }
+    const DEFAULTS: &[&str] = &[
+        "导入", "打开", "存储", "保存", "选择", "上传", "确定",
+        "Open", "Import", "Choose", "Save", "Upload", "OK",
+    ];
+    for &want in DEFAULTS {
+        for &b in &btns {
+            let t = ax_attr_str(b, "AXTitle");
+            if menu_segment_matches(&t, want) {
+                let ret = CFRetain(b);
+                release_all(btns);
+                return ret;
+            }
+        }
+    }
+    release_all(btns);
+    ptr::null()
+}
+
+pub fn ax_drive_file_dialog(
+    pid: u32,
+    window_id: u64,
+    target_dir: &str,
+    basenames: &[String],
+    select_folder: bool,
+    save_as: &str,
+    confirm: bool,
+    confirm_label: Option<&str>,
+) -> Result<FileDialogResult, String> {
+    if pid == 0 {
+        return Err("Cannot drive file dialog: invalid pid=0".into());
+    }
+    // Keep host app silently in its current Z-order; never pop the window to top
+    unsafe {
+        ensure_background_key_window(pid, window_id, None, None, None);
+    }
+
+    unsafe {
+        let ax_app = AXUIElementCreateApplication(pid as i32);
+        if ax_app.is_null() {
+            return Err(format!("Failed to attach AXUIElement for pid={pid}"));
+        }
+
+        // Wait up to 2.5s for NSOpenPanel / NSSavePanel AXSheet or Dialog to appear
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        let mut panel: AXUIElementRef = ptr::null();
+        while Instant::now() < deadline {
+            panel = find_file_panel_root(ax_app, window_id);
+            if !panel.is_null() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+        if panel.is_null() {
+            CFRelease(ax_app);
+            return Err("No open/save file dialog (AXSheet/AXDialog) found for target application. Trigger File -> Open / Import first.".into());
+        }
+
+        let target_path = std::path::Path::new(target_dir);
+        let target_dir_name = target_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+
+        // Step 1: Navigate directory if needed (clipboard-free & IME-safe via AXValue injection)
+        if !target_dir.is_empty() {
+            let cur_loc = panel_current_folder_name(panel);
+            let already_there = !target_dir_name.is_empty()
+                && cur_loc.eq_ignore_ascii_case(&target_dir_name);
+            if !already_there {
+                send_panel_key_to_pid(
+                    pid,
+                    5,
+                    K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_SHIFT,
+                );
+                let mut goto_field: AXUIElementRef = ptr::null();
+                let gf_deadline = Instant::now() + Duration::from_millis(1000);
+                while Instant::now() < gf_deadline {
+                    goto_field = find_goto_text_field(panel);
+                    if !goto_field.is_null() {
+                        break;
+                    }
+                    // Also check application-level focused element (macOS 14/15 Go-To popover may live as a separate panel window)
+                    let focused = ax_copy_attr(ax_app, "AXFocusedUIElement");
+                    if !focused.is_null() {
+                        let r = ax_attr_str(focused, "AXRole");
+                        if matches!(r.as_str(), "AXTextField" | "AXComboBox") {
+                            goto_field = focused;
+                            break;
+                        }
+                        CFRelease(focused);
+                    }
+                    thread::sleep(Duration::from_millis(80));
+                }
+
+                if !goto_field.is_null() {
+                    let cf_dir = cfstr(target_dir);
+                    if !cf_dir.is_null() {
+                        let _ = ax_set_attr(goto_field, "AXValue", cf_dir);
+                        CFRelease(cf_dir);
+                    }
+                    CFRelease(goto_field);
+                    thread::sleep(Duration::from_millis(180));
+                    send_panel_key_to_pid(pid, 36, 0);
+                    thread::sleep(Duration::from_millis(320));
+                    // On macOS Sequoia, Go-to-Folder autocomplete popover may take a second Return
+                    let still_open = find_goto_text_field(panel);
+                    if !still_open.is_null() {
+                        CFRelease(still_open);
+                        send_panel_key_to_pid(pid, 36, 0);
+                        thread::sleep(Duration::from_millis(320));
+                    }
+                }
+
+                // Wait for panel location to update
+                let nav_deadline = Instant::now() + Duration::from_millis(1200);
+                let mut arrived = false;
+                while Instant::now() < nav_deadline {
+                    let loc_now = panel_current_folder_name(panel);
+                    if !target_dir_name.is_empty() && loc_now.eq_ignore_ascii_case(&target_dir_name) {
+                        arrived = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+
+                // Deterministic fallback for paths under ~/Desktop: Cmd+Shift+D + AXOpen subfolder steps
+                if !arrived {
+                    if let Ok(home) = std::env::var("HOME") {
+                        let desktop_prefix = std::path::PathBuf::from(home).join("Desktop");
+                        if let Ok(rel) = target_path.strip_prefix(&desktop_prefix) {
+                            send_panel_key_to_pid(
+                                pid,
+                                2,
+                                K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_SHIFT,
+                            );
+                            thread::sleep(Duration::from_millis(450));
+                            for comp in rel.components() {
+                                if let Some(seg) = comp.as_os_str().to_str() {
+                                    let _ = open_folder_by_name_in_panel(panel, seg);
+                                    thread::sleep(Duration::from_millis(350));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 2: Set Save-As filename if requested
+        if !save_as.is_empty() {
+            let fields = find_descendants_by_role(panel, &["AXTextField"], 5, 250);
+            for &f in &fields {
+                if ax_attr_str(f, "AXSubrole") == "AXSearchField" {
+                    continue;
+                }
+                let cf_name = cfstr(save_as);
+                if !cf_name.is_null() {
+                    let rc = ax_set_attr(f, "AXValue", cf_name);
+                    CFRelease(cf_name);
+                    if rc == 0 {
+                        break;
+                    }
+                }
+            }
+            release_all(fields);
+        }
+
+        // Step 3: Select target files (or folder) cleanly
+        let mut selected_files: Vec<String> = Vec::new();
+        if !basenames.is_empty() && !select_folder {
+            // For multi-file selection, List View (Cmd+2 -> AXOutline + AXSelectedRows) is 100% deterministic
+            let mut outline = find_file_outline(panel);
+            if outline.is_null() && basenames.len() > 1 {
+                send_panel_key_to_pid(pid, 19, K_CG_EVENT_FLAG_MASK_COMMAND);
+                thread::sleep(Duration::from_millis(380));
+                outline = find_file_outline(panel);
+            }
+
+            if !outline.is_null() {
+                let rows_ref = ax_copy_attr(outline, "AXRows");
+                let mut matched_rows: Vec<AXUIElementRef> = Vec::new();
+                if !rows_ref.is_null() {
+                    let rcnt = CFArrayGetCount(rows_ref);
+                    for i in 0..rcnt {
+                        let row = CFArrayGetValueAtIndex(rows_ref, i);
+                        if row.is_null() {
+                            continue;
+                        }
+                        let txt = extract_descendant_text(row, 4);
+                        if let Some(matched_name) = basenames
+                            .iter()
+                            .find(|want| filename_matches_target(&txt, want))
+                        {
+                            matched_rows.push(CFRetain(row));
+                            if !selected_files.contains(matched_name) {
+                                selected_files.push(matched_name.clone());
+                            }
+                        }
+                    }
+                    CFRelease(rows_ref);
+                }
+
+                if !matched_rows.is_empty() {
+                    let _ = ax_set_attr(outline, "AXFocused", kCFBooleanTrue);
+                    thread::sleep(Duration::from_millis(80));
+                    let cf_arr = cf_array_from_elements(&matched_rows);
+                    if !cf_arr.is_null() {
+                        let _ = ax_set_attr(outline, "AXSelectedRows", cf_arr);
+                        CFRelease(cf_arr);
+                    }
+                    // Verify actual selected count; if outline rejected bulk array, set AXSelected on each row
+                    let mut actual_sel = 0usize;
+                    let sel_check = ax_copy_attr(outline, "AXSelectedRows");
+                    if !sel_check.is_null() {
+                        actual_sel = CFArrayGetCount(sel_check).max(0) as usize;
+                        CFRelease(sel_check);
+                    }
+                    if actual_sel < matched_rows.len() {
+                        for &r in &matched_rows {
+                            let _ = ax_set_attr(r, "AXSelected", kCFBooleanTrue);
+                        }
+                        let sel_check2 = ax_copy_attr(outline, "AXSelectedRows");
+                        if !sel_check2.is_null() {
+                            actual_sel = CFArrayGetCount(sel_check2).max(0) as usize;
+                            CFRelease(sel_check2);
+                        }
+                    }
+                    // Final fallback for contiguous multi-row selection: select first row then Shift+Down
+                    if actual_sel < matched_rows.len() && matched_rows.len() > 1 {
+                        let first_arr = cf_array_from_elements(&matched_rows[0..1]);
+                        if !first_arr.is_null() {
+                            let _ = ax_set_attr(outline, "AXSelectedRows", first_arr);
+                            CFRelease(first_arr);
+                        }
+                        thread::sleep(Duration::from_millis(80));
+                        let steps = matched_rows.len() - 1;
+                        for _ in 0..steps {
+                            send_panel_key_to_pid(pid, 125, K_CG_EVENT_FLAG_MASK_SHIFT);
+                            thread::sleep(Duration::from_millis(30));
+                        }
+                        thread::sleep(Duration::from_millis(120));
+                        let sel_check3 = ax_copy_attr(outline, "AXSelectedRows");
+                        if !sel_check3.is_null() {
+                            actual_sel = CFArrayGetCount(sel_check3).max(0) as usize;
+                            CFRelease(sel_check3);
+                        }
+                    }
+                    if actual_sel > 0 && actual_sel < selected_files.len() {
+                        selected_files.truncate(actual_sel);
+                    }
+                }
+                release_all(matched_rows);
+                CFRelease(outline);
+            } else {
+                // Icon/Grid view selection via outer & section AXList + AXSelectedChildren
+                let (outer_list, section_list) = find_file_icon_lists(panel);
+                if !section_list.is_null() {
+                    let ch_ref = ax_copy_attr(section_list, "AXChildren");
+                    let mut matched_groups: Vec<AXUIElementRef> = Vec::new();
+                    if !ch_ref.is_null() {
+                        let cnt = CFArrayGetCount(ch_ref);
+                        for i in 0..cnt {
+                            let g = CFArrayGetValueAtIndex(ch_ref, i);
+                            if g.is_null() {
+                                continue;
+                            }
+                            let txt = extract_descendant_text(g, 3);
+                            if let Some(matched_name) = basenames
+                                .iter()
+                                .find(|want| filename_matches_target(&txt, want))
+                            {
+                                matched_groups.push(CFRetain(g));
+                                if !selected_files.contains(matched_name) {
+                                    selected_files.push(matched_name.clone());
+                                }
+                            }
+                        }
+                        CFRelease(ch_ref);
+                    }
+                    if !matched_groups.is_empty() {
+                        let _ = ax_set_attr(outer_list, "AXFocused", kCFBooleanTrue);
+                        let cf_arr = cf_array_from_elements(&matched_groups);
+                        if !cf_arr.is_null() {
+                            let _ = ax_set_attr(outer_list, "AXSelectedChildren", cf_arr);
+                            let _ = ax_set_attr(section_list, "AXSelectedChildren", cf_arr);
+                            CFRelease(cf_arr);
+                        }
+                        for &g in &matched_groups {
+                            let _ = ax_set_attr(g, "AXSelected", kCFBooleanTrue);
+                        }
+                    }
+                    release_all(matched_groups);
+                    CFRelease(section_list);
+                    if !outer_list.is_null() {
+                        CFRelease(outer_list);
+                    }
+                }
+            }
+        }
+
+        // Step 4: Confirm dialog if requested
+        let mut confirmed = false;
+        let mut button_clicked = String::new();
+        if confirm {
+            let btn = find_confirm_button(panel, confirm_label);
+            if !btn.is_null() {
+                button_clicked = ax_attr_str(btn, "AXTitle").trim().to_string();
+                let wait_dl = Instant::now() + Duration::from_millis(600);
+                while Instant::now() < wait_dl {
+                    if ax_attr_bool(btn, "AXEnabled").unwrap_or(true) {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(60));
+                }
+                if ax_perform(btn, "AXPress") == 0 {
+                    confirmed = true;
+                }
+                CFRelease(btn);
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+
+        CFRelease(panel);
+        CFRelease(ax_app);
+
+        let selected_count = selected_files.len();
+        if !basenames.is_empty() && !select_folder && selected_count == 0 {
+            return Err(format!(
+                "Navigated to \"{target_dir}\", but none of the requested files ({:?}) could be selected in the file dialog.",
+                basenames
+            ));
+        }
+
+        Ok(FileDialogResult {
+            ok: true,
+            directory: target_dir.to_string(),
+            selected_count,
+            selected_files,
+            save_as: save_as.to_string(),
+            confirmed,
+            button_clicked: button_clicked.clone(),
+            message: if confirmed {
+                format!(
+                    "已选择 {selected_count} 个文件并点击「{}」确认导入/打开",
+                    if button_clicked.is_empty() { "确定" } else { &button_clicked }
+                )
+            } else {
+                format!("已在文件对话框中选中 {selected_count} 个文件（confirm=false，尚未点击确认）")
+            },
+        })
     }
 }
 

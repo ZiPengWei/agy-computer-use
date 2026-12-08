@@ -1,6 +1,6 @@
 # Agent 自动安装指南
 
-本手册面向 **Antigravity**、**Codex**、**Claude Code** 及其他具备本地命令执行能力的 AI Agent，用于零人工干预地安装与核验 **Computer Use (v2.0.0 纯 Rust 零依赖原生版)** 插件。整个安装与运行过程**无需 Python、无需 Rust、不创建 `.venv`、不消耗外部模型 API，也不改动 Antigravity 主程序文件**。
+本手册面向 **Antigravity**、**Codex**、**Claude Code** 及其他具备本地命令执行能力的 AI Agent，用于零人工干预地快速安装与核验 **Computer Use (v2.4.0 纯 Rust 零依赖原生版)** 插件（无需先调用 GitHub REST API 探路，直接下载 `releases/latest/download/computer-use-plugin.zip` 一步到位）。整个安装与运行过程**无需 Python、无需 Rust、不创建 `.venv`、不消耗外部模型 API，也不改动 Antigravity 主程序文件**。
 
 ---
 
@@ -56,7 +56,7 @@
 安装脚本会自动完成：
 - 将插件复制到 `~/.gemini/config/plugins/computer-use`（Windows 为 `%USERPROFILE%\.gemini\config\plugins\computer-use`），并自动清理旧版 v1.x 的 Python `.venv` 残留；
 - 自动安装对应平台预编译原生二进制（优先使用压缩包内自带的 `bin/<platform>/computer-use[.exe]`；若是从源码仓库安装则自动从 GitHub Releases 下载对应架构原生二进制；仅在离线且本机已有 `cargo` 时才回退源码编译）；
-- 在 macOS 上自动清除隔离属性并执行本地 Ad-hoc 签名，并写入当前机器的 `mcp_config.json`。
+- 在 macOS 上自动清除隔离属性、执行本地 Ad-hoc 签名、写入 `mcp_config.json`，并在 Antigravity 会话环境中自动调用 `RefreshMcpServers` 热激活最新 MCP 服务。
 
 ### 第 3 步：核验安装结果与系统权限
 1. 确认目标插件目录下的 `plugin.json`、`mcp_config.json` 与原生二进制均已就位并读取版本号（`version`）。

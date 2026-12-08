@@ -12,12 +12,39 @@ use crate::macos::ax::{
 };
 use crate::types::{Bounds, OcrLine, Point, TextMatch};
 use crate::vision_tools::{
-    autocontrast_rgb, compute_downscale_factors, encode_png_bytes, fuzzy_similarity,
-    normalize_text, normalize_with_spans,
+    autocontrast_rgb, compute_downscale_factors, fuzzy_similarity, normalize_text,
+    normalize_with_spans,
 };
 
 #[link(name = "Vision", kind = "framework")]
 extern "C" {}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+    fn CGColorSpaceRelease(space: *mut c_void);
+    fn CGDataProviderCreateWithData(
+        info: *mut c_void,
+        data: *const c_void,
+        size: usize,
+        release_data: *const c_void,
+    ) -> *mut c_void;
+    fn CGDataProviderRelease(provider: *mut c_void);
+    fn CGImageCreate(
+        width: usize,
+        height: usize,
+        bits_per_component: usize,
+        bits_per_pixel: usize,
+        bytes_per_row: usize,
+        space: *mut c_void,
+        bitmap_info: u32,
+        provider: *mut c_void,
+        decode: *const f64,
+        should_interpolate: bool,
+        intent: i32,
+    ) -> *mut c_void;
+    fn CGImageRelease(image: *mut c_void);
+}
 
 fn vision_box_to_px(bb: CGRect, img_w: u32, img_h: u32) -> Bounds {
     let w_f = img_w as f64;
@@ -59,35 +86,63 @@ unsafe fn run_vision_pass(
     enhance: bool,
 ) -> Vec<VisionRawLine> {
     let (orig_w, orig_h) = (img.width(), img.height());
-    let work_img = if enhance || upscale > 1.01 {
+    let owned_work: Option<RgbaImage> = if enhance || upscale > 1.01 {
         let base = if enhance { autocontrast_rgb(img) } else { img.clone() };
         if upscale > 1.01 {
             let nw = ((base.width() as f64) * upscale).round().max(1.0) as u32;
             let nh = ((base.height() as f64) * upscale).round().max(1.0) as u32;
-            resize(&base, nw, nh, FilterType::CatmullRom)
+            Some(resize(&base, nw, nh, FilterType::CatmullRom))
         } else {
-            base
+            Some(base)
         }
+    } else if img.width() > 1920 {
+        let scale = 1920.0 / (img.width() as f64);
+        let nh = ((img.height() as f64) * scale).round().max(1.0) as u32;
+        Some(resize(img, 1920, nh, FilterType::Triangle))
     } else {
-        img.clone()
+        None
     };
+    let work_ref: &RgbaImage = owned_work.as_ref().unwrap_or(img);
+    let raw = work_ref.as_raw();
 
-    let Ok(png_bytes) = encode_png_bytes(&work_img) else {
+    let cs = CGColorSpaceCreateDeviceRGB();
+    if cs.is_null() {
         return Vec::new();
-    };
-
-    let ns_data: *mut Object = msg_send![
-        class!(NSData),
-        dataWithBytes: png_bytes.as_ptr() as *const c_void
-        length: png_bytes.len()
-    ];
-    if ns_data.is_null() {
+    }
+    let provider = CGDataProviderCreateWithData(
+        ptr::null_mut(),
+        raw.as_ptr() as *const c_void,
+        raw.len(),
+        ptr::null(),
+    );
+    if provider.is_null() {
+        CGColorSpaceRelease(cs);
+        return Vec::new();
+    }
+    // kCGImageAlphaNoneSkipLast (5) | kCGBitmapByteOrder32Big (16384) = 16389
+    let cg_img = CGImageCreate(
+        work_ref.width() as usize,
+        work_ref.height() as usize,
+        8,
+        32,
+        (work_ref.width() as usize) * 4,
+        cs,
+        16389,
+        provider,
+        ptr::null(),
+        false,
+        0,
+    );
+    CGDataProviderRelease(provider);
+    CGColorSpaceRelease(cs);
+    if cg_img.is_null() {
         return Vec::new();
     }
 
     let req_alloc: *mut Object = msg_send![class!(VNRecognizeTextRequest), alloc];
     let req: *mut Object = msg_send![req_alloc, init];
     if req.is_null() {
+        CGImageRelease(cg_img);
         return Vec::new();
     }
     let _: *mut Object = msg_send![req, autorelease];
@@ -111,10 +166,11 @@ unsafe fn run_vision_pass(
     let handler_alloc: *mut Object = msg_send![class!(VNImageRequestHandler), alloc];
     let handler: *mut Object = msg_send![
         handler_alloc,
-        initWithData: ns_data
+        initWithCGImage: cg_img
         options: empty_dict
     ];
     if handler.is_null() {
+        CGImageRelease(cg_img);
         return Vec::new();
     }
     let _: *mut Object = msg_send![handler, autorelease];
@@ -122,6 +178,7 @@ unsafe fn run_vision_pass(
     let reqs_arr: *mut Object = msg_send![class!(NSArray), arrayWithObject: req];
     let mut err: *mut Object = ptr::null_mut();
     let ok: BOOL = msg_send![handler, performRequests: reqs_arr error: &mut err];
+    CGImageRelease(cg_img);
     if ok == NO {
         return Vec::new();
     }

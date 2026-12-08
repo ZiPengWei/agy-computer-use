@@ -255,7 +255,12 @@ pub fn execute_batch(
             "draw" | "draw_path" | "draw_shape" => {
                 let shape = val_str(step, "shape").unwrap_or("path");
                 let strokes = generate_shape_strokes(shape, step)?;
-                let dur = val_f64(step, "duration", 0.35);
+                let default_dur = if strokes.len() > 1 {
+                    ((strokes.len() as f64) * 0.28).clamp(0.32, 10.0)
+                } else {
+                    0.32
+                };
+                let dur = val_f64(step, "duration", default_dur);
                 let button = val_str(step, "button").unwrap_or("left");
                 let modifiers = val_string_list(step, "modifiers");
                 if let Some(name) = step_app {
@@ -360,6 +365,43 @@ pub fn execute_batch(
                     ctrl.hotkey(&keys)?;
                     logs.push(format!("[#{idx}] hotkey({})", keys.join("+")));
                 }
+            }
+            "menu" | "click_menu" => {
+                let name = step_app.ok_or_else(|| format!("step #{idx} menu requires 'app'"))?;
+                let path = val_string_list(step, "path");
+                if path.is_empty() {
+                    return Err(format!("step #{idx} menu requires non-empty 'path' array"));
+                }
+                let activate = val_bool(step, "activate", false);
+                let mut target = get_or_open_target(name, &mut app_cache, false, true)?;
+                let clicked = target.click_menu(&path, activate)?;
+                app_cache.insert(name.to_string(), target);
+                logs.push(format!("[#{idx}] click_menu({name}, \"{clicked}\")"));
+            }
+            "file_dialog" => {
+                let name = step_app.ok_or_else(|| format!("step #{idx} file_dialog requires 'app'"))?;
+                let paths = val_string_list(step, "paths");
+                let directory = val_str(step, "directory");
+                let extensions = val_string_list(step, "extensions");
+                let select_folder = val_bool(step, "select_folder", false);
+                let save_as = val_str(step, "save_as");
+                let confirm = val_bool(step, "confirm", true);
+                let confirm_label = val_str(step, "confirm_label");
+                let mut target = get_or_open_target(name, &mut app_cache, false, true)?;
+                let res = target.file_dialog(
+                    &paths,
+                    directory,
+                    &extensions,
+                    select_folder,
+                    save_as,
+                    confirm,
+                    confirm_label,
+                )?;
+                app_cache.insert(name.to_string(), target);
+                logs.push(format!(
+                    "[#{idx}] file_dialog({name}, selected={}, confirmed={})",
+                    res.selected_count, res.confirmed
+                ));
             }
             "wait_change" => {
                 let name = step_app.ok_or_else(|| format!("step #{idx} wait_change requires 'app'"))?;
@@ -840,75 +882,100 @@ fn build_rhai_engine(ctrl: Arc<DesktopController>, cap: Arc<Mutex<CaptureBuf>>) 
     });
     engine.register_fn("move_to", |a: &mut AppHandle, x: Dynamic, y: Dynamic| -> Result<(), Box<EvalAltResult>> {
         let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
-        g.move_to(dyn_to_f64(x)?, dyn_to_f64(y)?, 0.16).map_err(err_box)
+        g.move_to(dyn_to_f64(x)?, dyn_to_f64(y)?, 0.04).map_err(err_box)
     });
     engine.register_fn("drag_to", |a: &mut AppHandle, x: Dynamic, y: Dynamic| -> Result<(), Box<EvalAltResult>> {
         let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
-        g.drag_to(dyn_to_f64(x)?, dyn_to_f64(y)?, 0.24, "left").map_err(err_box)
+        g.drag_to(dyn_to_f64(x)?, dyn_to_f64(y)?, 0.10, "left").map_err(err_box)
     });
     engine.register_fn("drag_to_mod", |a: &mut AppHandle, x: Dynamic, y: Dynamic, modifier: &str| -> Result<(), Box<EvalAltResult>> {
         let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
         let mods = if modifier.trim().is_empty() { vec![] } else { vec![modifier.to_string()] };
-        g.drag_to_ex(dyn_to_f64(x)?, dyn_to_f64(y)?, 0.28, "left", &mods, true).map_err(err_box)
+        g.drag_to_ex(dyn_to_f64(x)?, dyn_to_f64(y)?, 0.12, "left", &mods, true).map_err(err_box)
     });
     engine.register_fn("draw_path", |a: &mut AppHandle, pts: Array| -> Result<i64, Box<EvalAltResult>> {
         let points = dyn_points_from_array(pts)?;
         let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
-        let n = g.draw_path(&points, false, 0.35, "left", &[], None).map_err(err_box)?;
+        let n = g.draw_path(&points, false, 0.24, "left", &[], None).map_err(err_box)?;
         Ok(n as i64)
     });
     engine.register_fn("draw_path_closed", |a: &mut AppHandle, pts: Array, closed: bool| -> Result<i64, Box<EvalAltResult>> {
         let points = dyn_points_from_array(pts)?;
         let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
-        let n = g.draw_path(&points, closed, 0.35, "left", &[], None).map_err(err_box)?;
+        let dur = if closed { 0.32 } else { 0.24 };
+        let n = g.draw_path(&points, closed, dur, "left", &[], None).map_err(err_box)?;
         Ok(n as i64)
     });
     engine.register_fn("draw_curve", |a: &mut AppHandle, pts: Array, closed: bool| -> Result<i64, Box<EvalAltResult>> {
         let raw = dyn_points_from_array(pts)?;
         let smooth = catmull_rom_subdivide(&raw, closed, 8);
         let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
-        let n = g.draw_strokes(&[smooth], 0.45, "left", &[], None).map_err(err_box)?;
+        let dur = if closed { 0.32 } else { 0.24 };
+        let n = g.draw_strokes(&[smooth], dur, "left", &[], None).map_err(err_box)?;
         Ok(n as i64)
     });
     engine.register_fn("draw_line", |a: &mut AppHandle, x1: Dynamic, y1: Dynamic, x2: Dynamic, y2: Dynamic| -> Result<i64, Box<EvalAltResult>> {
         let pts = vec![(dyn_to_f64(x1)?, dyn_to_f64(y1)?), (dyn_to_f64(x2)?, dyn_to_f64(y2)?)];
         let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
-        let n = g.draw_strokes(&[pts], 0.25, "left", &[], None).map_err(err_box)?;
+        let n = g.draw_strokes(&[pts], 0.12, "left", &[], None).map_err(err_box)?;
         Ok(n as i64)
     });
     engine.register_fn("draw_rect", |a: &mut AppHandle, x: Dynamic, y: Dynamic, w: Dynamic, h: Dynamic| -> Result<i64, Box<EvalAltResult>> {
         let v = json!({ "x": dyn_to_f64(x)?, "y": dyn_to_f64(y)?, "width": dyn_to_f64(w)?, "height": dyn_to_f64(h)? });
         let strokes = generate_shape_strokes("rect", &v).map_err(err_box)?;
         let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
-        let n = g.draw_strokes(&strokes, 0.38, "left", &[], None).map_err(err_box)?;
+        let n = g.draw_strokes(&strokes, 0.32, "left", &[], None).map_err(err_box)?;
+        Ok(n as i64)
+    });
+    engine.register_fn("draw_rounded_rect", |a: &mut AppHandle, x: Dynamic, y: Dynamic, w: Dynamic, h: Dynamic, r: Dynamic| -> Result<i64, Box<EvalAltResult>> {
+        let v = json!({
+            "x": dyn_to_f64(x)?,
+            "y": dyn_to_f64(y)?,
+            "width": dyn_to_f64(w)?,
+            "height": dyn_to_f64(h)?,
+            "radius": dyn_to_f64(r)?
+        });
+        let strokes = generate_shape_strokes("rounded_rect", &v).map_err(err_box)?;
+        let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
+        let n = g.draw_strokes(&strokes, 0.32, "left", &[], None).map_err(err_box)?;
         Ok(n as i64)
     });
     engine.register_fn("draw_circle", |a: &mut AppHandle, cx: Dynamic, cy: Dynamic, r: Dynamic| -> Result<i64, Box<EvalAltResult>> {
         let v = json!({ "cx": dyn_to_f64(cx)?, "cy": dyn_to_f64(cy)?, "radius": dyn_to_f64(r)? });
         let strokes = generate_shape_strokes("circle", &v).map_err(err_box)?;
         let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
-        let n = g.draw_strokes(&strokes, 0.45, "left", &[], None).map_err(err_box)?;
+        let n = g.draw_strokes(&strokes, 0.32, "left", &[], None).map_err(err_box)?;
         Ok(n as i64)
     });
     engine.register_fn("draw_ellipse", |a: &mut AppHandle, cx: Dynamic, cy: Dynamic, rx: Dynamic, ry: Dynamic| -> Result<i64, Box<EvalAltResult>> {
         let v = json!({ "cx": dyn_to_f64(cx)?, "cy": dyn_to_f64(cy)?, "rx": dyn_to_f64(rx)?, "ry": dyn_to_f64(ry)? });
         let strokes = generate_shape_strokes("ellipse", &v).map_err(err_box)?;
         let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
-        let n = g.draw_strokes(&strokes, 0.45, "left", &[], None).map_err(err_box)?;
+        let n = g.draw_strokes(&strokes, 0.32, "left", &[], None).map_err(err_box)?;
         Ok(n as i64)
     });
     engine.register_fn("draw_arrow", |a: &mut AppHandle, x1: Dynamic, y1: Dynamic, x2: Dynamic, y2: Dynamic| -> Result<i64, Box<EvalAltResult>> {
         let v = json!({ "from": [dyn_to_f64(x1)?, dyn_to_f64(y1)?], "to": [dyn_to_f64(x2)?, dyn_to_f64(y2)?] });
         let strokes = generate_shape_strokes("arrow", &v).map_err(err_box)?;
         let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
-        let n = g.draw_strokes(&strokes, 0.35, "left", &[], None).map_err(err_box)?;
+        let n = g.draw_strokes(&strokes, 0.16, "left", &[], None).map_err(err_box)?;
+        Ok(n as i64)
+    });
+    engine.register_fn("draw_batch", |a: &mut AppHandle, items: Array| -> Result<i64, Box<EvalAltResult>> {
+        let val = serde_json::to_value(Dynamic::from(items))
+            .map_err(|e| err_box(format!("draw_batch serialize failed: {e}")))?;
+        let wrapped = json!({ "items": val });
+        let strokes = generate_shape_strokes("batch", &wrapped).map_err(err_box)?;
+        let dur = ((strokes.len() as f64) * 0.28).clamp(0.32, 10.0);
+        let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
+        let n = g.draw_strokes(&strokes, dur, "left", &[], None).map_err(err_box)?;
         Ok(n as i64)
     });
     engine.register_fn("drag_box", |a: &mut AppHandle, x1: Dynamic, y1: Dynamic, x2: Dynamic, y2: Dynamic, modifier: &str| -> Result<i64, Box<EvalAltResult>> {
         let pts = vec![(dyn_to_f64(x1)?, dyn_to_f64(y1)?), (dyn_to_f64(x2)?, dyn_to_f64(y2)?)];
         let mods = if modifier.trim().is_empty() { vec![] } else { vec![modifier.to_string()] };
         let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
-        let n = g.draw_strokes(&[pts], 0.30, "left", &mods, None).map_err(err_box)?;
+        let n = g.draw_strokes(&[pts], 0.10, "left", &mods, None).map_err(err_box)?;
         Ok(n as i64)
     });
     engine.register_fn("scroll", |a: &mut AppHandle, clicks: Dynamic| -> Result<(), Box<EvalAltResult>> {
@@ -951,6 +1018,30 @@ fn build_rhai_engine(ctrl: Arc<DesktopController>, cap: Arc<Mutex<CaptureBuf>>) 
     engine.register_fn("activate", |a: &mut AppHandle| -> Result<String, Box<EvalAltResult>> {
         let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
         g.activate().map_err(err_box)
+    });
+    engine.register_fn("click_menu", |a: &mut AppHandle, m1: &str, m2: &str| -> Result<String, Box<EvalAltResult>> {
+        let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
+        g.click_menu(&[m1.to_string(), m2.to_string()], false).map_err(err_box)
+    });
+    engine.register_fn("click_menu", |a: &mut AppHandle, m1: &str, m2: &str, m3: &str| -> Result<String, Box<EvalAltResult>> {
+        let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
+        g.click_menu(&[m1.to_string(), m2.to_string(), m3.to_string()], false).map_err(err_box)
+    });
+    engine.register_fn("click_menu", |a: &mut AppHandle, path: Array| -> Result<String, Box<EvalAltResult>> {
+        let segs: Vec<String> = path.into_iter().filter_map(|v| v.into_string().ok()).collect();
+        let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
+        g.click_menu(&segs, false).map_err(err_box)
+    });
+    engine.register_fn("file_dialog_dir", |a: &mut AppHandle, dir: &str, confirm: bool| -> Result<Dynamic, Box<EvalAltResult>> {
+        let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
+        let res = g.file_dialog(&[], Some(dir), &[], false, None, confirm, None).map_err(err_box)?;
+        to_dynamic(&res)
+    });
+    engine.register_fn("file_dialog_files", |a: &mut AppHandle, files: Array, confirm: bool| -> Result<Dynamic, Box<EvalAltResult>> {
+        let paths: Vec<String> = files.into_iter().filter_map(|v| v.into_string().ok()).collect();
+        let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
+        let res = g.file_dialog(&paths, None, &[], false, None, confirm, None).map_err(err_box)?;
+        to_dynamic(&res)
     });
     engine.register_fn("clear_hud", |a: &mut AppHandle| {
         if let Ok(g) = a.inner.lock() {
