@@ -705,7 +705,7 @@ pub fn run_mcp_server() -> Result<(), String> {
                         },
                         "serverInfo": {
                             "name": "computer-use",
-                            "version": "2.1.0"
+                            "version": "2.2.0"
                         }
                     }
                 })

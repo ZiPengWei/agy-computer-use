@@ -27,7 +27,7 @@ fn has_flag(args: &[String], flag: &str) -> bool {
 pub fn run_cli(args: &[String]) -> Result<(), String> {
     if args.is_empty() || has_flag(args, "-h") || has_flag(args, "--help") {
         println!(
-            "computer-use cli v2.1.0\n\nSubcommands:\n  \
+            "computer-use cli v2.2.0\n\nSubcommands:\n  \
              permissions [--request]\n  \
              windows [--all]\n  \
              inspect --app <NAME> [--max N] [--static] [--ocr]\n  \
@@ -52,7 +52,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             let front = ctrl.active_app();
             let out = json!({
                 "platform": current_platform_name(),
-                "version": "2.1.0",
+                "version": "2.2.0",
                 "permissions": perms,
                 "screen_size": { "width": sw, "height": sh },
                 "active_app": front
@@ -170,7 +170,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
 }
 
 fn run_live_verify() -> Result<(), String> {
-    println!("=== computer-use v2.1.0 Pure-Rust Live Desktop Verification ===");
+    println!("=== computer-use v2.2.0 Pure-Rust Live Desktop Verification ===");
     let _ = stop_hud_daemon();
     let log_file = hud_log_path();
     if log_file.exists() {

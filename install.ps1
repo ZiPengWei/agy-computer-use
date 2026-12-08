@@ -33,6 +33,9 @@ Copy-Item -Force (Join-Path $SrcRoot "README.md") (Join-Path $TargetDir "README.
 Copy-Item -Force (Join-Path $SrcRoot "README_EN.md") (Join-Path $TargetDir "README_EN.md")
 Copy-Item -Force (Join-Path $SrcRoot "LICENSE") (Join-Path $TargetDir "LICENSE")
 Copy-Item -Force (Join-Path $SrcRoot "assets\logo.png") (Join-Path $TargetDir "assets\logo.png")
+if (Test-Path (Join-Path $SrcRoot "assets\banner.png")) {
+    Copy-Item -Force (Join-Path $SrcRoot "assets\banner.png") (Join-Path $TargetDir "assets\banner.png")
+}
 
 foreach ($subdir in @("docs", "scripts", "skills")) {
     $dst = Join-Path $TargetDir $subdir
@@ -101,5 +104,5 @@ foreach ($legacy in @($OldPluginDir, $OldSkillDir)) {
     }
 }
 
-Write-Host "Installed Antigravity plugin (Pure Rust v2.1.0, zero Python required) to: $TargetDir"
+Write-Host "Installed Antigravity plugin (Pure Rust v2.2.0, zero Python required) to: $TargetDir"
 Write-Host "Native binary: $TargetBin"

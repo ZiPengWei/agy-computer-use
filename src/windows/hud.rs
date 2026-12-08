@@ -47,12 +47,12 @@ const DT_CENTER: u32 = 0x0001;
 // Color-key BGR = #010203
 const CHROMA_KEY_BGR: u32 = 0x0003_0201;
 
-// BGR accent colors for up to 4 concurrent tracks
+// BGR executive accent colors for up to 4 concurrent tracks
 const TRACK_COLORS_BGR: [u32; 4] = [
-    0x0042_8CFF, // Warm Orange (#FF8C42)
-    0x00F8_BD38, // Sky Cyan (#38BDF8)
-    0x0099_D334, // Emerald (#34D399)
-    0x00FA_8BA7, // Soft Violet (#A78BFA)
+    0x00F7_8F4D, // Royal Sapphire (#4D8FF7)
+    0x00E0_BD38, // Platinum Cyan (#38BDE0)
+    0x0096_C733, // Emerald Sage (#33C796)
+    0x00F2_7A8C, // Muted Indigo (#8C7AF2)
 ];
 
 #[repr(C)]
@@ -156,6 +156,8 @@ extern "system" {
     fn RoundRect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32, width: i32, height: i32) -> i32;
     fn Ellipse(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> i32;
     fn Polygon(hdc: HDC, apt: *const POINT, cpt: i32) -> i32;
+    fn MoveToEx(hdc: HDC, x: i32, y: i32, lppt: *mut POINT) -> i32;
+    fn LineTo(hdc: HDC, x: i32, y: i32) -> i32;
     fn SetBkMode(hdc: HDC, mode: i32) -> i32;
     fn SetTextColor(hdc: HDC, color: u32) -> u32;
     fn CreateFontW(
@@ -263,61 +265,61 @@ unsafe fn paint_overlay_hwnd(ov_hwnd: HWND, hdc: HDC, paint_rc: RECT) {
     let (bx, by, bw, bh) = (wb.x, wb.y, wb.width, wb.height);
     let (ox, oy) = (bx - PAD_X, by - PAD_TOP);
 
-    // 1. Hollow rounded window border strictly around the controlled app window
+    // 1. Sleek architectural hollow rounded border strictly around the controlled app window
     let null_brush = GetStockObject(5); // NULL_BRUSH
-    let border_pen = CreatePen(PS_SOLID, 3, col);
+    let border_pen = CreatePen(PS_SOLID, 2, col);
     let old_pen = SelectObject(hdc, border_pen);
     let old_brush = SelectObject(hdc, null_brush);
-    RoundRect(hdc, PAD_X, PAD_TOP, PAD_X + bw, PAD_TOP + bh, 16, 16);
+    RoundRect(hdc, PAD_X, PAD_TOP, PAD_X + bw, PAD_TOP + bh, 12, 12);
     SelectObject(hdc, old_pen);
     SelectObject(hdc, old_brush);
     DeleteObject(border_pen);
 
-    // 2. Top-left pill badge
+    // 2. Top-left executive obsidian squircle control capsule
     let label = if total_vis > 1 {
         if tr.action.is_empty() {
             format!("协同控制 [{rank}/{total_vis}] · {}", tr.app_name)
         } else {
-            format!("协同控制 [{rank}/{total_vis}] · {} · {}", tr.app_name, tr.action)
+            format!("协同控制 [{rank}/{total_vis}] · {}  |  {}", tr.app_name, tr.action)
         }
     } else if tr.action.is_empty() {
         format!("正在控制 · {}", tr.app_name)
     } else {
-        format!("正在控制 · {} · {}", tr.app_name, tr.action)
+        format!("正在控制 · {}  |  {}", tr.app_name, tr.action)
     };
-    let pill_w = ((label.chars().count() as i32) * 12 + 44).max(160);
-    let (px0, py0) = (PAD_X + 6, 8);
-    let pill_brush = CreateSolidBrush(0x001F_1619);
-    let pill_pen = CreatePen(PS_SOLID, 2, col);
+    let pill_w = ((label.chars().count() as i32) * 11 + 42).max(150);
+    let (px0, py0) = (PAD_X + 6, 9);
+    let pill_brush = CreateSolidBrush(0x001E_140F); // Deep obsidian (#0F141E)
+    let pill_pen = CreatePen(PS_SOLID, 1, col);
     let op = SelectObject(hdc, pill_pen);
     let ob = SelectObject(hdc, pill_brush);
-    RoundRect(hdc, px0, py0, px0 + pill_w, py0 + 27, 24, 24);
+    RoundRect(hdc, px0, py0, px0 + pill_w, py0 + 25, 12, 12);
     SelectObject(hdc, op);
     SelectObject(hdc, ob);
     DeleteObject(pill_pen);
     DeleteObject(pill_brush);
 
-    // Green live status dot
-    let dot_brush = CreateSolidBrush(0x008E_EB4E);
-    let dot_pen = CreatePen(PS_SOLID, 1, 0x008E_EB4E);
+    // Emerald jewel status indicator
+    let dot_brush = CreateSolidBrush(0x0094_D634); // Emerald (#34D694)
+    let dot_pen = CreatePen(PS_SOLID, 1, 0x0094_D634);
     let op2 = SelectObject(hdc, dot_pen);
     let ob2 = SelectObject(hdc, dot_brush);
-    Ellipse(hdc, px0 + 10, py0 + 9, px0 + 19, py0 + 18);
+    Ellipse(hdc, px0 + 10, py0 + 9, px0 + 17, py0 + 16);
     SelectObject(hdc, op2);
     SelectObject(hdc, ob2);
     DeleteObject(dot_pen);
     DeleteObject(dot_brush);
 
     let font_face = to_wide("Microsoft YaHei UI");
-    let font = CreateFontW(15, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 0, 0, font_face.as_ptr());
+    let font = CreateFontW(14, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 0, 0, font_face.as_ptr());
     let of = SelectObject(hdc, font);
     SetBkMode(hdc, TRANSPARENT_BK);
-    SetTextColor(hdc, 0x00EC_F6FF);
+    SetTextColor(hdc, 0x00FF_F8F4);
     let mut text_rc = RECT {
-        left: px0 + 26,
+        left: px0 + 24,
         top: py0,
         right: px0 + pill_w - 8,
-        bottom: py0 + 27,
+        bottom: py0 + 25,
     };
     let wlabel = to_wide(&label);
     DrawTextW(hdc, wlabel.as_ptr(), (wlabel.len() - 1) as i32, &mut text_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -326,42 +328,43 @@ unsafe fn paint_overlay_hwnd(ov_hwnd: HWND, hdc: HDC, paint_rc: RECT) {
 
     let now = Instant::now();
 
-    // 3. Comet trail clamped strictly inside window rect
-    let t_brush = CreateSolidBrush(col);
-    let t_pen = CreatePen(PS_SOLID, 1, col);
-    let opt = SelectObject(hdc, t_pen);
-    let obt = SelectObject(hdc, t_brush);
-    let total_pts = tr.trail.len().max(1) as f64;
-    for (idx, &(tx, ty, _)) in tr.trail.iter().enumerate() {
-        let (txc, tyc) = wb.clamp_point(tx, ty);
-        let r = (2.0 + ((idx + 1) as f64 / total_pts) * 4.5).round() as i32;
-        let lx = (txc.round() as i32) - ox;
-        let ly = (tyc.round() as i32) - oy;
-        Ellipse(
-            hdc,
-            (lx - r).max(PAD_X),
-            (ly - r).max(PAD_TOP),
-            (lx + r).min(PAD_X + bw),
-            (ly + r).min(PAD_TOP + bh),
-        );
+    // 3. Connected silk light-ribbon trail strictly inside window rect
+    if tr.trail.len() >= 2 {
+        let t_pen = CreatePen(PS_SOLID, 2, col);
+        let opt = SelectObject(hdc, t_pen);
+        for idx in 1..tr.trail.len() {
+            let (tx0, ty0, _) = tr.trail[idx - 1];
+            let (tx1, ty1, _) = tr.trail[idx];
+            let dist = ((tx1 - tx0).powi(2) + (ty1 - ty0).powi(2)).sqrt();
+            if dist > 180.0 || dist < 0.5 {
+                continue;
+            }
+            let (c0x, c0y) = wb.clamp_point(tx0, ty0);
+            let (c1x, c1y) = wb.clamp_point(tx1, ty1);
+            let x0 = ((c0x.round() as i32) - ox).clamp(PAD_X, PAD_X + bw);
+            let y0 = ((c0y.round() as i32) - oy).clamp(PAD_TOP, PAD_TOP + bh);
+            let x1 = ((c1x.round() as i32) - ox).clamp(PAD_X, PAD_X + bw);
+            let y1 = ((c1y.round() as i32) - oy).clamp(PAD_TOP, PAD_TOP + bh);
+            MoveToEx(hdc, x0, y0, ptr::null_mut());
+            LineTo(hdc, x1, y1);
+        }
+        SelectObject(hdc, opt);
+        DeleteObject(t_pen);
     }
-    SelectObject(hdc, opt);
-    SelectObject(hdc, obt);
-    DeleteObject(t_pen);
-    DeleteObject(t_brush);
 
-    // 4. Click ripples clamped inside window rect
+    // 4. Precision concentric sonar click ripples inside window rect
     for rp in &tr.ripples {
         let el = now.duration_since(rp.started_at).as_secs_f64() - rp.delay_sec;
         if el < 0.0 || el > RIPPLE_DURATION_SEC {
             continue;
         }
         let prog = el / RIPPLE_DURATION_SEC;
-        let rad = (7.0 + (1.0 - (1.0 - prog).powi(3)) * 32.0).round() as i32;
+        let eased = 1.0 - (1.0 - prog).powi(3);
+        let rad = (5.0 + eased * 24.0).round() as i32;
         let rx = (rp.x.round() as i32) - ox;
         let ry = (rp.y.round() as i32) - oy;
-        let rcol = if rp.button == "right" { 0x00FF_C747 } else { col };
-        let rpen = CreatePen(PS_SOLID, 3, rcol);
+        let rcol = if rp.button == "right" { 0x0052_BDF5 } else { col };
+        let rpen = CreatePen(PS_SOLID, 2, rcol);
         let op3 = SelectObject(hdc, rpen);
         let ob3 = SelectObject(hdc, null_brush);
         Ellipse(
@@ -376,21 +379,18 @@ unsafe fn paint_overlay_hwnd(ov_hwnd: HWND, hdc: HDC, paint_rc: RECT) {
         DeleteObject(rpen);
     }
 
-    // 5. Simulated AI cursor strictly inside window
+    // 5. Sleek 4-vertex obsidian precision chevron dart cursor + AI monogram strictly inside window
     if let (Some(cx_g), Some(cy_g)) = (tr.cx, tr.cy) {
         let (cxc, cyc) = wb.clamp_point(cx_g, cy_g);
         let cx = (cxc.round() as i32) - ox;
         let cy = (cyc.round() as i32) - oy;
         let poly = [
             POINT { x: cx, y: cy },
-            POINT { x: cx, y: (cy + 24).min(PAD_TOP + bh) },
-            POINT { x: (cx + 6).min(PAD_X + bw), y: (cy + 19).min(PAD_TOP + bh) },
-            POINT { x: (cx + 11).min(PAD_X + bw), y: (cy + 27).min(PAD_TOP + bh) },
-            POINT { x: (cx + 14).min(PAD_X + bw), y: (cy + 25).min(PAD_TOP + bh) },
-            POINT { x: (cx + 10).min(PAD_X + bw), y: (cy + 17).min(PAD_TOP + bh) },
-            POINT { x: (cx + 18).min(PAD_X + bw), y: (cy + 16).min(PAD_TOP + bh) },
+            POINT { x: (cx + 1).min(PAD_X + bw), y: (cy + 19).min(PAD_TOP + bh) },
+            POINT { x: (cx + 6).min(PAD_X + bw), y: (cy + 14).min(PAD_TOP + bh) },
+            POINT { x: (cx + 14).min(PAD_X + bw), y: (cy + 12).min(PAD_TOP + bh) },
         ];
-        let cbrush = CreateSolidBrush(col);
+        let cbrush = CreateSolidBrush(0x0021_1712); // Obsidian-graphite (#121721)
         let cpen = CreatePen(PS_SOLID, 2, 0x00FF_FFFF);
         let op4 = SelectObject(hdc, cpen);
         let ob4 = SelectObject(hdc, cbrush);
@@ -400,21 +400,21 @@ unsafe fn paint_overlay_hwnd(ov_hwnd: HWND, hdc: HDC, paint_rc: RECT) {
         DeleteObject(cpen);
         DeleteObject(cbrush);
 
-        let tx1 = if cx + 40 <= PAD_X + bw { cx + 17 } else { (cx - 28).max(PAD_X + 4) };
-        let ty1 = if cy + 32 <= PAD_TOP + bh { cy + 17 } else { (cy - 20).max(PAD_TOP + 4) };
-        let tb = CreateSolidBrush(0x001F_1619);
+        let tx1 = if cx + 36 <= PAD_X + bw { cx + 13 } else { (cx - 26).max(PAD_X + 4) };
+        let ty1 = if cy + 28 <= PAD_TOP + bh { cy + 14 } else { (cy - 18).max(PAD_TOP + 4) };
+        let tb = CreateSolidBrush(0x001E_140F);
         let tp = CreatePen(PS_SOLID, 1, col);
         let op5 = SelectObject(hdc, tp);
         let ob5 = SelectObject(hdc, tb);
-        RoundRect(hdc, tx1, ty1, tx1 + 22, ty1 + 14, 10, 10);
+        RoundRect(hdc, tx1, ty1, tx1 + 20, ty1 + 13, 6, 6);
         SelectObject(hdc, op5);
         SelectObject(hdc, ob5);
         DeleteObject(tp);
         DeleteObject(tb);
 
-        let ai_font = CreateFontW(11, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 0, 0, font_face.as_ptr());
+        let ai_font = CreateFontW(10, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 0, 0, font_face.as_ptr());
         let oaf = SelectObject(hdc, ai_font);
-        let mut arc = RECT { left: tx1, top: ty1, right: tx1 + 22, bottom: ty1 + 14 };
+        let mut arc = RECT { left: tx1, top: ty1, right: tx1 + 20, bottom: ty1 + 13 };
         let wai = to_wide("AI");
         DrawTextW(hdc, wai.as_ptr(), 2, &mut arc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SelectObject(hdc, oaf);

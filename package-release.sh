@@ -26,6 +26,9 @@ do
 done
 
 cp "$SRC_ROOT/assets/logo.png" "$STAGE_DIR/assets/logo.png"
+if [ -f "$SRC_ROOT/assets/banner.png" ]; then
+  cp "$SRC_ROOT/assets/banner.png" "$STAGE_DIR/assets/banner.png"
+fi
 
 for subdir in docs scripts skills; do
   cp -R "$SRC_ROOT/$subdir" "$STAGE_DIR/$subdir"

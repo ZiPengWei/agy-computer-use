@@ -37,6 +37,9 @@ cp "$SRC_ROOT/README.md" "$TARGET_DIR/README.md"
 cp "$SRC_ROOT/README_EN.md" "$TARGET_DIR/README_EN.md"
 cp "$SRC_ROOT/LICENSE" "$TARGET_DIR/LICENSE"
 cp "$SRC_ROOT/assets/logo.png" "$TARGET_DIR/assets/logo.png"
+if [ -f "$SRC_ROOT/assets/banner.png" ]; then
+  cp "$SRC_ROOT/assets/banner.png" "$TARGET_DIR/assets/banner.png"
+fi
 
 for subdir in docs scripts skills; do
   rm -rf "$TARGET_DIR/$subdir"
@@ -103,5 +106,5 @@ for legacy in "$OLD_PLUGIN_DIR" "$OLD_SKILL_DIR" "$OLD_SKILL_DIR_2"; do
   fi
 done
 
-printf '%s\n' "Installed Antigravity plugin (Pure Rust v2.1.0, zero Python required) to: $TARGET_DIR"
+printf '%s\n' "Installed Antigravity plugin (Pure Rust v2.2.0, zero Python required) to: $TARGET_DIR"
 printf '%s\n' "Native binary: $TARGET_BIN"

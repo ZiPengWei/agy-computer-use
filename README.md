@@ -3,7 +3,7 @@
   <h1>Computer Use</h1>
   <p><strong>Antigravity（反重力）跨平台纯 Rust 零依赖本机桌面直控插件</strong></p>
   <p>无需 Python · 无需 Rust · 无浏览器沙盒隔离 · 零外部 API 依赖 · 原生支持 macOS 与 Windows</p>
-  <p>v2.1.0 | Pure Rust Native Binary | MIT License | Antigravity 2.0+ | macOS (arm64/x64) &amp; Windows (x64)</p>
+  <p>v2.2.0 | Pure Rust Native Binary | MIT License | Antigravity 2.0+ | macOS (arm64/x64) &amp; Windows (x64)</p>
   <p><strong>简体中文</strong> | <a href="README_EN.md">English</a></p>
   <p>
     <a href="#方式一发给-agent-一句话自动安装推荐">Agent 一键安装</a> |
@@ -13,6 +13,7 @@
     <a href="#使用示例">使用示例</a> |
     <a href="#更新与卸载">卸载</a>
   </p>
+  <p><img src="assets/banner.png" width="100%" alt="Computer Use Executive Architecture Banner" /></p>
 </div>
 
 ---

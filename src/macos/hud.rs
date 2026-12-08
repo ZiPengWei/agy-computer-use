@@ -36,10 +36,10 @@ const NS_APP_ACTIVATION_POLICY_ACCESSORY: isize = 1;
 const NS_WINDOW_COLLECTION_BEHAVIOR: usize = 8 | 64 | 256;
 
 const TRACK_PALETTES: [(f64, f64, f64); 4] = [
-    (1.00, 0.55, 0.26), // Warm Orange
-    (0.22, 0.74, 0.98), // Sky Cyan
-    (0.20, 0.84, 0.60), // Emerald
-    (0.66, 0.55, 0.98), // Soft Violet
+    (0.30, 0.56, 0.97), // Royal Sapphire (#4D8FF7)
+    (0.22, 0.74, 0.88), // Platinum Cyan (#38BDE0)
+    (0.20, 0.78, 0.59), // Emerald Sage (#33C796)
+    (0.55, 0.48, 0.95), // Muted Indigo (#8C7AF2)
 ];
 
 static SIGNAL_QUIT: AtomicBool = AtomicBool::new(false);
@@ -591,39 +591,39 @@ impl HudController {
             size: CGSize { width: bw, height: bh },
         };
 
-        // 1. Pulsing glowing window border
-        let pulse = 0.5 + 0.5 * (t_sec * 3.8).sin();
+        // 1. Refined architectural dual-hairline focus border
+        let pulse = 0.5 + 0.5 * (t_sec * 2.8).sin();
         let outer: *mut Object = msg_send![
             class!(NSBezierPath),
             bezierPathWithRoundedRect: win_rect
-            xRadius: 11.0f64
-            yRadius: 11.0f64
+            xRadius: 10.0f64
+            yRadius: 10.0f64
         ];
-        let _: () = msg_send![outer, setLineWidth: 6.0f64];
-        let c_outer = rgba(ar, ag, ab, alpha * (0.16 + 0.10 * pulse));
+        let _: () = msg_send![outer, setLineWidth: 3.5f64];
+        let c_outer = rgba(ar, ag, ab, alpha * (0.10 + 0.05 * pulse));
         let _: () = msg_send![c_outer, setStroke];
         let _: () = msg_send![outer, stroke];
 
         let inner: *mut Object = msg_send![
             class!(NSBezierPath),
             bezierPathWithRoundedRect: win_rect
-            xRadius: 11.0f64
-            yRadius: 11.0f64
+            xRadius: 10.0f64
+            yRadius: 10.0f64
         ];
-        let _: () = msg_send![inner, setLineWidth: 2.2f64];
-        let c_inner = rgba(ar, ag, ab, alpha * (0.80 + 0.16 * pulse));
+        let _: () = msg_send![inner, setLineWidth: 1.35f64];
+        let c_inner = rgba(ar, ag, ab, alpha * (0.74 + 0.12 * pulse));
         let _: () = msg_send![c_inner, setStroke];
         let _: () = msg_send![inner, stroke];
 
-        // 2. Top-left pill badge
+        // 2. Top-left executive obsidian control capsule
         let (badge_x, badge_y) = if by < 44.0 {
             (PAD_X + 10.0, PAD_TOP + 8.0)
         } else {
-            (PAD_X + 6.0, 6.0)
+            (PAD_X + 6.0, 7.0)
         };
         Self::draw_badge_pill(track, badge_x, badge_y, alpha, t_sec, (ar, ag, ab), rank, total_active);
 
-        // 3. Clipped in-window simulated cursor, comet trail & ripples
+        // 3. Clipped in-window simulated cursor, silk light-ribbon trail & precision sonar ripples
         let _: () = msg_send![class!(NSGraphicsContext), saveGraphicsState];
         let clip_path: *mut Object = msg_send![
             class!(NSBezierPath),
@@ -634,26 +634,29 @@ impl HudController {
         let _: () = msg_send![clip_path, addClip];
 
         if track.trail.len() >= 2 {
-            let total = track.trail.len() as f64;
-            for (idx, &(tx, ty, ts)) in track.trail.iter().enumerate() {
-                let age = now.duration_since(ts).as_secs_f64();
-                let age_ratio = (1.0 - age / 0.35).max(0.0);
-                let order_ratio = ((idx + 1) as f64) / total;
-                let dot_alpha = alpha * age_ratio * order_ratio * 0.45;
-                if dot_alpha <= 0.01 {
+            let total = (track.trail.len() - 1) as f64;
+            for idx in 1..track.trail.len() {
+                let (x0, y0, _) = track.trail[idx - 1];
+                let (x1, y1, ts1) = track.trail[idx];
+                let dist = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
+                if dist > 180.0 || dist < 0.5 {
                     continue;
                 }
-                let px = tx - origin_x;
-                let py = ty - origin_y;
-                let rad = 2.4 + order_ratio * 6.0;
-                let r = CGRect {
-                    origin: CGPoint { x: px - rad, y: py - rad },
-                    size: CGSize { width: rad * 2.0, height: rad * 2.0 },
-                };
-                let col = rgba(ar, ag, ab, dot_alpha);
-                let _: () = msg_send![col, setFill];
-                let oval: *mut Object = msg_send![class!(NSBezierPath), bezierPathWithOvalInRect: r];
-                let _: () = msg_send![oval, fill];
+                let age = now.duration_since(ts1).as_secs_f64();
+                let age_ratio = (1.0 - age / 0.30).max(0.0);
+                let order_ratio = (idx as f64) / total;
+                let seg_alpha = alpha * age_ratio * order_ratio * 0.36;
+                if seg_alpha <= 0.01 {
+                    continue;
+                }
+                let seg: *mut Object = msg_send![class!(NSBezierPath), bezierPath];
+                let _: () = msg_send![seg, moveToPoint: CGPoint { x: x0 - origin_x, y: y0 - origin_y }];
+                let _: () = msg_send![seg, lineToPoint: CGPoint { x: x1 - origin_x, y: y1 - origin_y }];
+                let _: () = msg_send![seg, setLineCapStyle: 1usize]; // NSLineCapStyleRound
+                let _: () = msg_send![seg, setLineWidth: 0.8 + order_ratio * 2.0];
+                let col = rgba(ar, ag, ab, seg_alpha);
+                let _: () = msg_send![col, setStroke];
+                let _: () = msg_send![seg, stroke];
             }
         }
 
@@ -666,20 +669,31 @@ impl HudController {
             let eased = 1.0 - (1.0 - prog).powi(3);
             let rx = rp.x - origin_x;
             let ry = rp.y - origin_y;
-            let rad = 7.0 + eased * 34.0;
-            let (cr, cg, cb) = if rp.button == "right" { (0.28, 0.78, 1.0) } else { (ar, ag, ab) };
+            let rad = 5.0 + eased * 24.0;
+            let (cr, cg, cb) = if rp.button == "right" { (0.96, 0.74, 0.32) } else { (ar, ag, ab) };
             let r = CGRect {
                 origin: CGPoint { x: rx - rad, y: ry - rad },
                 size: CGSize { width: rad * 2.0, height: rad * 2.0 },
             };
             let oval: *mut Object = msg_send![class!(NSBezierPath), bezierPathWithOvalInRect: r];
-            let cf = rgba(cr, cg, cb, alpha * (1.0 - prog) * 0.18);
+            let cf = rgba(cr, cg, cb, alpha * (1.0 - prog) * 0.07);
             let _: () = msg_send![cf, setFill];
             let _: () = msg_send![oval, fill];
-            let _: () = msg_send![oval, setLineWidth: 3.0 * (1.0 - prog * 0.5)];
-            let cs = rgba(cr, cg, cb, alpha * (1.0 - prog) * 0.88);
+            let _: () = msg_send![oval, setLineWidth: 1.25f64];
+            let cs = rgba(cr, cg, cb, alpha * (1.0 - prog) * 0.78);
             let _: () = msg_send![cs, setStroke];
             let _: () = msg_send![oval, stroke];
+
+            let irad = 2.5 + eased * 9.0;
+            let ir = CGRect {
+                origin: CGPoint { x: rx - irad, y: ry - irad },
+                size: CGSize { width: irad * 2.0, height: irad * 2.0 },
+            };
+            let ioval: *mut Object = msg_send![class!(NSBezierPath), bezierPathWithOvalInRect: ir];
+            let _: () = msg_send![ioval, setLineWidth: 0.9f64];
+            let ics = rgba(0.96, 0.98, 1.0, alpha * (1.0 - prog) * 0.55);
+            let _: () = msg_send![ics, setStroke];
+            let _: () = msg_send![ioval, stroke];
         }
 
         if let (Some(cx_g), Some(cy_g)) = (track.cursor_x, track.cursor_y) {
@@ -707,18 +721,18 @@ impl HudController {
                 format!("协同控制 [{rank}/{total_active}] · {}", track.display_app_name)
             } else {
                 format!(
-                    "协同控制 [{rank}/{total_active}] · {} · {}",
+                    "协同控制 [{rank}/{total_active}] · {}  |  {}",
                     track.display_app_name, track.action_label
                 )
             }
         } else if track.action_label.is_empty() {
             format!("正在控制 · {}", track.display_app_name)
         } else {
-            format!("正在控制 · {} · {}", track.display_app_name, track.action_label)
+            format!("正在控制 · {}  |  {}", track.display_app_name, track.action_label)
         };
 
-        let font: *mut Object = msg_send![class!(NSFont), boldSystemFontOfSize: 12.0f64];
-        let text_col = rgba(0.99, 0.97, 0.94, alpha);
+        let font: *mut Object = msg_send![class!(NSFont), boldSystemFontOfSize: 11.5f64];
+        let text_col = rgba(0.95, 0.97, 1.00, alpha);
         let keys: [*mut Object; 2] = [NSFontAttributeName, NSForegroundColorAttributeName];
         let vals: [*mut Object; 2] = [font, text_col];
         let attrs: *mut Object = msg_send![
@@ -733,8 +747,9 @@ impl HudController {
         let _: *mut Object = msg_send![attr_str, autorelease];
         let text_size: CGSize = msg_send![attr_str, size];
 
-        let pill_h = 27.0;
-        let pill_w = (text_size.width + 38.0).max(130.0);
+        let pill_h = 25.0;
+        let pill_w = (text_size.width + 36.0).max(126.0);
+        let corner_r = 7.0;
 
         if let Some((fx, fy, fw, fh)) = track.last_frame {
             let needed_w = bx + pill_w + 14.0;
@@ -754,16 +769,16 @@ impl HudController {
         }
 
         let shadow_r = CGRect {
-            origin: CGPoint { x: bx, y: by + 2.0 },
+            origin: CGPoint { x: bx, y: by + 1.6 },
             size: CGSize { width: pill_w, height: pill_h },
         };
         let shadow_p: *mut Object = msg_send![
             class!(NSBezierPath),
             bezierPathWithRoundedRect: shadow_r
-            xRadius: pill_h / 2.0
-            yRadius: pill_h / 2.0
+            xRadius: corner_r
+            yRadius: corner_r
         ];
-        let cs = rgba(0.0, 0.0, 0.0, alpha * 0.34);
+        let cs = rgba(0.0, 0.0, 0.0, alpha * 0.30);
         let _: () = msg_send![cs, setFill];
         let _: () = msg_send![shadow_p, fill];
 
@@ -774,43 +789,49 @@ impl HudController {
         let pill_p: *mut Object = msg_send![
             class!(NSBezierPath),
             bezierPathWithRoundedRect: pill_r
-            xRadius: pill_h / 2.0
-            yRadius: pill_h / 2.0
+            xRadius: corner_r
+            yRadius: corner_r
         ];
-        let cbg = rgba(0.10, 0.09, 0.12, alpha * 0.91);
+        let cbg = rgba(0.06, 0.08, 0.12, alpha * 0.93);
         let _: () = msg_send![cbg, setFill];
         let _: () = msg_send![pill_p, fill];
-        let _: () = msg_send![pill_p, setLineWidth: 1.5f64];
-        let cbd = rgba(ar, ag, ab, alpha * 0.94);
+        let _: () = msg_send![pill_p, setLineWidth: 1.0f64];
+        let cbd = rgba(
+            ar * 0.72 + 0.28,
+            ag * 0.72 + 0.28,
+            ab * 0.72 + 0.28,
+            alpha * 0.58,
+        );
         let _: () = msg_send![cbd, setStroke];
         let _: () = msg_send![pill_p, stroke];
 
-        // Breathing live dot
-        let pulse = 0.5 + 0.5 * (t_sec * 5.0).sin();
-        let dcx = bx + 15.0;
+        // Refined emerald jewel status indicator with hairline breathing ring
+        let pulse = 0.5 + 0.5 * (t_sec * 4.2).sin();
+        let dcx = bx + 13.5;
         let dcy = by + pill_h / 2.0;
-        let hr = 4.8 + 3.0 * pulse;
+        let hr = 4.6 + 2.2 * pulse;
         let halo_r = CGRect {
             origin: CGPoint { x: dcx - hr, y: dcy - hr },
             size: CGSize { width: hr * 2.0, height: hr * 2.0 },
         };
-        let ch = rgba(0.32, 0.92, 0.56, alpha * (0.28 * (1.0 - pulse * 0.5)));
-        let _: () = msg_send![ch, setFill];
         let ho: *mut Object = msg_send![class!(NSBezierPath), bezierPathWithOvalInRect: halo_r];
-        let _: () = msg_send![ho, fill];
+        let _: () = msg_send![ho, setLineWidth: 1.0f64];
+        let ch = rgba(0.20, 0.84, 0.58, alpha * (0.48 * (1.0 - pulse * 0.55)));
+        let _: () = msg_send![ch, setStroke];
+        let _: () = msg_send![ho, stroke];
 
-        let cr = 3.8;
+        let cr = 3.1;
         let core_r = CGRect {
             origin: CGPoint { x: dcx - cr, y: dcy - cr },
             size: CGSize { width: cr * 2.0, height: cr * 2.0 },
         };
-        let cc = rgba(0.30, 0.92, 0.56, alpha);
+        let cc = rgba(0.20, 0.84, 0.58, alpha);
         let _: () = msg_send![cc, setFill];
         let co: *mut Object = msg_send![class!(NSBezierPath), bezierPathWithOvalInRect: core_r];
         let _: () = msg_send![co, fill];
 
         let ty = by + (pill_h - text_size.height) / 2.0 - 0.5;
-        let _: () = msg_send![attr_str, drawAtPoint: CGPoint { x: bx + 26.0, y: ty }];
+        let _: () = msg_send![attr_str, drawAtPoint: CGPoint { x: bx + 24.0, y: ty }];
     }
 
     unsafe fn draw_simulated_cursor(
@@ -824,50 +845,50 @@ impl HudController {
     ) {
         let (ar, ag, ab) = accent;
         let scale = match track.last_click_press_at {
-            Some(ts) if now.duration_since(ts).as_secs_f64() <= 0.12 => 0.86,
+            Some(ts) if now.duration_since(ts).as_secs_f64() <= 0.12 => 0.88,
             _ => 1.0,
         };
 
         if track.dragging {
-            let pulse = 0.5 + 0.5 * (t_sec * 8.0).sin();
-            let hr = 13.0 + pulse * 4.0;
+            let pulse = 0.5 + 0.5 * (t_sec * 6.5).sin();
+            let hr = 11.0 + pulse * 2.5;
             let r = CGRect {
                 origin: CGPoint { x: cx - hr, y: cy - hr },
                 size: CGSize { width: hr * 2.0, height: hr * 2.0 },
             };
             let oval: *mut Object = msg_send![class!(NSBezierPath), bezierPathWithOvalInRect: r];
-            let cf = rgba(ar, ag, ab, alpha * 0.22);
+            let cf = rgba(ar, ag, ab, alpha * 0.12);
             let _: () = msg_send![cf, setFill];
             let _: () = msg_send![oval, fill];
-            let _: () = msg_send![oval, setLineWidth: 2.0f64];
-            let cs = rgba(ar, ag, ab, alpha * 0.85);
+            let _: () = msg_send![oval, setLineWidth: 1.2f64];
+            let cs = rgba(ar, ag, ab, alpha * 0.78);
             let _: () = msg_send![cs, setStroke];
             let _: () = msg_send![oval, stroke];
         }
 
-        let gr = 15.0;
+        // Subtle ambient focus halo at cursor tip
+        let gr = 9.0;
         let glow_r = CGRect {
             origin: CGPoint { x: cx - gr, y: cy - gr },
             size: CGSize { width: gr * 2.0, height: gr * 2.0 },
         };
-        let cg_col = rgba(ar, ag, ab, alpha * 0.20);
+        let cg_col = rgba(ar, ag, ab, alpha * 0.12);
         let _: () = msg_send![cg_col, setFill];
         let glow: *mut Object = msg_send![class!(NSBezierPath), bezierPathWithOvalInRect: glow_r];
         let _: () = msg_send![glow, fill];
 
-        let pts: [(f64, f64); 7] = [
+        // Sleek 4-vertex executive faceted chevron dart (Linear / Figma / Pitch style)
+        let pts: [(f64, f64); 4] = [
             (0.0, 0.0),
-            (0.0, 24.0),
-            (6.2, 18.6),
-            (10.6, 27.5),
-            (14.3, 25.6),
-            (9.9, 16.8),
-            (17.6, 16.2),
+            (1.0, 18.5),
+            (6.4, 13.8),
+            (14.2, 11.8),
         ];
 
+        // Ambient drop shadow
         let shadow: *mut Object = msg_send![class!(NSBezierPath), bezierPath];
         for (i, &(px, py)) in pts.iter().enumerate() {
-            let pt = CGPoint { x: cx + px * scale + 1.4, y: cy + py * scale + 1.8 };
+            let pt = CGPoint { x: cx + px * scale + 1.0, y: cy + py * scale + 1.6 };
             if i == 0 {
                 let _: () = msg_send![shadow, moveToPoint: pt];
             } else {
@@ -875,10 +896,11 @@ impl HudController {
             }
         }
         let _: () = msg_send![shadow, closePath];
-        let csh = rgba(0.05, 0.04, 0.06, alpha * 0.42);
+        let csh = rgba(0.02, 0.03, 0.06, alpha * 0.36);
         let _: () = msg_send![csh, setFill];
         let _: () = msg_send![shadow, fill];
 
+        // Obsidian-graphite dart body
         let arrow: *mut Object = msg_send![class!(NSBezierPath), bezierPath];
         for (i, &(px, py)) in pts.iter().enumerate() {
             let pt = CGPoint { x: cx + px * scale, y: cy + py * scale };
@@ -890,18 +912,30 @@ impl HudController {
         }
         let _: () = msg_send![arrow, closePath];
         let _: () = msg_send![arrow, setLineJoinStyle: 1usize]; // NSLineJoinStyleRound
-        let cfill = rgba(ar, ag, ab, alpha * 0.98);
+        let cfill = rgba(0.07, 0.09, 0.13, alpha * 0.97);
         let _: () = msg_send![cfill, setFill];
         let _: () = msg_send![arrow, fill];
-        let _: () = msg_send![arrow, setLineWidth: 2.0f64];
-        let cstrk = rgba(1.0, 1.0, 1.0, alpha * 0.98);
+
+        // Machined right-wing sapphire sheen facet
+        let facet: *mut Object = msg_send![class!(NSBezierPath), bezierPath];
+        let _: () = msg_send![facet, moveToPoint: CGPoint { x: cx, y: cy }];
+        let _: () = msg_send![facet, lineToPoint: CGPoint { x: cx + pts[2].0 * scale, y: cy + pts[2].1 * scale }];
+        let _: () = msg_send![facet, lineToPoint: CGPoint { x: cx + pts[3].0 * scale, y: cy + pts[3].1 * scale }];
+        let _: () = msg_send![facet, closePath];
+        let cfac = rgba(ar, ag, ab, alpha * 0.34);
+        let _: () = msg_send![cfac, setFill];
+        let _: () = msg_send![facet, fill];
+
+        // Crisp platinum-white rim border for universal light/dark UI legibility
+        let _: () = msg_send![arrow, setLineWidth: 1.35f64];
+        let cstrk = rgba(0.98, 0.99, 1.0, alpha * 0.98);
         let _: () = msg_send![cstrk, setStroke];
         let _: () = msg_send![arrow, stroke];
 
-        // "AI" tag kept cleanly inside window bounds
-        let (tag_w, tag_h) = (22.0, 14.0);
-        let mut tag_x = cx + 17.0;
-        let mut tag_y = cy + 17.0;
+        // Minimal architectural "AI" monogram badge strictly inside window bounds
+        let (tag_w, tag_h) = (20.0, 13.0);
+        let mut tag_x = cx + 12.5;
+        let mut tag_y = cy + 13.5;
         if let Some(wb) = track.bounds {
             let max_x = PAD_X + (wb.width as f64) - tag_w - 4.0;
             let max_y = PAD_TOP + (wb.height as f64) - tag_h - 4.0;
@@ -919,19 +953,19 @@ impl HudController {
         let tag_p: *mut Object = msg_send![
             class!(NSBezierPath),
             bezierPathWithRoundedRect: tag_r
-            xRadius: 7.0f64
-            yRadius: 7.0f64
+            xRadius: 4.0f64
+            yRadius: 4.0f64
         ];
-        let ctbg = rgba(0.11, 0.09, 0.13, alpha * 0.90);
+        let ctbg = rgba(0.07, 0.09, 0.13, alpha * 0.94);
         let _: () = msg_send![ctbg, setFill];
         let _: () = msg_send![tag_p, fill];
-        let _: () = msg_send![tag_p, setLineWidth: 1.1f64];
-        let ctbd = rgba(ar, ag, ab, alpha * 0.95);
+        let _: () = msg_send![tag_p, setLineWidth: 1.0f64];
+        let ctbd = rgba(ar, ag, ab, alpha * 0.82);
         let _: () = msg_send![ctbd, setStroke];
         let _: () = msg_send![tag_p, stroke];
 
-        let ai_font: *mut Object = msg_send![class!(NSFont), boldSystemFontOfSize: 9.0f64];
-        let ai_col = rgba(1.0, 0.95, 0.90, alpha);
+        let ai_font: *mut Object = msg_send![class!(NSFont), boldSystemFontOfSize: 8.5f64];
+        let ai_col = rgba(0.96, 0.98, 1.0, alpha);
         let keys: [*mut Object; 2] = [NSFontAttributeName, NSForegroundColorAttributeName];
         let vals: [*mut Object; 2] = [ai_font, ai_col];
         let attrs: *mut Object = msg_send![

@@ -225,12 +225,13 @@ pub fn draw_set_of_marks(
     let mut out = img.clone();
     let (sx, sy) = compute_upscale_factors((img.width(), img.height()), logical_size);
     let colors = [
-        Rgba([255, 110, 48, 255]),
-        Rgba([38, 178, 255, 255]),
-        Rgba([42, 204, 134, 255]),
-        Rgba([168, 128, 255, 255]),
+        Rgba([59, 130, 246, 255]),  // Royal Sapphire
+        Rgba([14, 165, 233, 255]),  // Slate Cyan
+        Rgba([16, 185, 129, 255]),  // Emerald Sage
+        Rgba([99, 102, 241, 255]),  // Muted Indigo
     ];
-    let white = Rgba([255, 255, 255, 255]);
+    let obsidian = Rgba([15, 23, 42, 238]);
+    let white = Rgba([248, 250, 252, 255]);
 
     for el in elements {
         let x0 = ((el.bounds.x as f64) * sx).round() as i32;
@@ -243,11 +244,12 @@ pub fn draw_set_of_marks(
         let col = colors[(el.id.saturating_sub(1)) % colors.len()];
         stroke_rect(&mut out, x0, y0, x1, y1, 2, col);
         let tag = el.id.to_string();
-        let tw = (tag.len() as i32) * 6 + 5;
+        let tw = (tag.len() as i32) * 6 + 7;
         let th = 11;
         let ty0 = if y0 >= th { y0 - th } else { y0 };
-        fill_rect(&mut out, x0, ty0, x0 + tw, ty0 + th, col);
-        draw_digits(&mut out, &tag, x0 + 3, ty0 + 2, white);
+        blend_rect(&mut out, x0, ty0, x0 + tw, ty0 + th, obsidian);
+        fill_rect(&mut out, x0, ty0, x0 + 2, ty0 + th, col);
+        draw_digits(&mut out, &tag, x0 + 4, ty0 + 2, white);
     }
     out
 }
@@ -268,12 +270,12 @@ pub fn draw_coordinate_grid(
     let major_thick = if sx >= 1.8 { 2 } else { 1 };
     let font_scale = if sx >= 1.6 { 2 } else { 1 };
 
-    let minor_col = Rgba([56, 189, 248, 70]);
-    let major_col = Rgba([56, 189, 248, 145]);
+    let minor_col = Rgba([148, 163, 184, 65]);
+    let major_col = Rgba([59, 130, 246, 135]);
     let shadow_col = Rgba([15, 23, 42, 95]);
-    let cross_col = Rgba([255, 140, 66, 200]);
-    let pill_bg = Rgba([15, 23, 42, 215]);
-    let white = Rgba([255, 255, 255, 255]);
+    let cross_col = Rgba([96, 165, 250, 210]);
+    let pill_bg = Rgba([15, 23, 42, 225]);
+    let white = Rgba([248, 250, 252, 255]);
 
     // Vertical grid lines (stepping in logical X coordinates)
     let mut lx = half_step;
