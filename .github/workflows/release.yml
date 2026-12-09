@@ -31,6 +31,7 @@ jobs:
 
       - name: Build macOS arm64 & x86_64 release binaries
         run: |
+          cargo test
           cargo build --release --target aarch64-apple-darwin
           cargo build --release --target x86_64-apple-darwin
           mkdir -p out
@@ -69,6 +70,7 @@ jobs:
       - name: Build static-CRT Windows x64 release binary
         shell: pwsh
         run: |
+          cargo test --target x86_64-pc-windows-msvc
           cargo build --release --target x86_64-pc-windows-msvc
           New-Item -ItemType Directory -Force -Path out | Out-Null
           Copy-Item target\x86_64-pc-windows-msvc\release\computer-use.exe out\computer-use-win32-x64.exe
@@ -123,15 +125,25 @@ jobs:
           cat > release_notes.md <<'EOF'
           ## 简体中文 (__TAG__)
 
-          ### 核心特性
-          - **100% 纯 Rust 零依赖原生引擎**：单原生二进制覆盖 `darwin-arm64`（Apple Silicon）、`darwin-x64`（Intel Mac）与 `win32-x64`（静态链接 CRT），终端用户无需安装 Python、Rust 或 VC++ 运行库，解压双击即用。
-          - **免截图极速定位 & 零抢占后台协同**：内置原生控件树检查（macOS `AXUIElement` / Windows `EnumChildWindows`）、系统原生离线中英文 OCR（Apple `Vision.framework` / WinRT `OcrEngine`）、Z 轴跟随 60 FPS 多应用 HUD 与内嵌持久化 Rhai 脚本沙箱。
-          - **画板与白板绘图增强套件**：支持空白画布逻辑坐标网格标尺（`annotate_grid` / `grid_step`）、`desktop_draw` 多点连续折线/Catmull-Rom 平滑曲线/几何图形/矢量框选拖拽，以及 `Shift` / `Alt` / `Space` / `Cmd` 修饰键伴随拖拽与滚轮缩放。
-          - **插件内置可视化控制台与一键热升级**：提供 Antigravity 侧边栏 / 右侧面板 `+` 入口（`ui://computer-use/dashboard.html`），支持可视化检查更新、一键原子热升级、权限检查与 HUD 启停控制。
-          - **丝滑直控套件（系统文件框 + 原生菜单 + 智能识应用）**：内置 `desktop_file_dialog`（一键驱动 macOS `NSOpenPanel` / Windows `#32770` 多选导入，零剪贴板/输入法干扰）、`desktop_menu`（50ms 原生顶部菜单栏直达）与 `desktop_open_app`（智能穿透子目录与中文别名秒开 + 阻塞弹窗自动预警）。
+          ### 核心更新
+          - **macOS Electron / Chromium / CEF 动态无障碍唤醒与 SkyLight 精确后台投递**：
+            - 新增基于内核进程启动时间戳（`proc_pidinfo`）的动态 AX 唤醒机制（优先 `AXManualAccessibility`，自动回退 `AXEnhancedUserInterface` 并做有界等待），自动解锁 Edge / Chrome / VS Code / 飞书 / 钉钉 / Claude / 剪映等应用的原生控件树，零 PID 复用污染。
+            - 新增后台被遮挡窗口 `AXWebArea` 零副作用 hit-test 脏树刷新与匿名布局容器深度豁免，彻底解决多层 DOM 嵌套扫不到按钮的问题。
+            - 升级 `SkyLight` 动态符号桥接（`SLEventPostToPid` + macOS 15+ `SLSEventAuthenticationMessage` 键盘认证兼容 macOS 14 防崩溃 + 无置顶 Key Window 切换），修复 `find_ax_window` 串窗回退隐患，并新增同 PID 多窗口后台按键防串窗守卫。
+          - **Windows 原生 COM `UI Automation (UIA)`、D3D11 `WGC` 后台截图与 UIPI 提权检测**：
+            - 引入微软官方纯 Rust `windows` 绑定（零运行时 DLL 依赖、静态 CRT 链接），实现单次 RPC 批量缓存的 `IUIAutomationCacheRequest` 树扫描，全面覆盖 WPF / WinUI 3 / UWP / Electron / 浏览器现代应用，并优先使用后台 `Invoke` / `Toggle` / `SelectionItem` / `ValuePattern`（带回读校验）。
+            - 新增 D3D11 `Windows.Graphics.Capture (WGC)`（硬件 + WARP 自动回退）在 `PrintWindow` 返回黑屏时无缝接管 DirectComposition / DXGI 窗口捕获，杜绝遮挡前台画面串图。
+            - 新增 Windows UIPI 访问令牌完整性级别检测，遇高权限管理员窗口事前明确返回 `[REFUSAL:background_uipi_blocked]`。
+          - **防漂移状态化令牌、`desktop_act` 动作回读与结构化拒绝契约**：
+            - `desktop_inspect_ui` 与 `desktop_screenshot` 自动签发 `snapshot_id`、`tree_revision`、控件 `token`（`el_X_Y`）与 `capture_id`（`cap_N`）；支持窗口纯平移自动重定位，窗口缩放或控件消失时自动拦截并返回标准结构化拒绝码（`snapshot_stale` / `capture_stale` / `background_unavailable` / `background_uipi_blocked` / `cdp_not_bound` / `policy_denied`）及 MCP `structuredContent`。
+            - 新增高精度语义工具 **`desktop_act`**（支持 `click`、`double_click`、`set_value`、`focus`、`toggle`、`select` 及动作后回读校验）。
+          - **纯 Rust 零依赖环回 CDP 浏览器直控与参数级安全策略沙盒**：
+            - 新增 **`desktop_browser`**（基于标准库 `TcpStream` 与内置 RFC 6455 WebSocket 实现，严格限制 `127.0.0.1`/`::1`/`localhost` 环回连接、显式 Profile 授权与多窗口唯一绑定，支持 `targets`、`inspect`、`navigate`、`click`、`set_value` 与显式 `eval`）。
+            - 新增参数级安全策略引擎（`COMPUTER_USE_POLICY_FILE`）：支持 JSON / YAML 策略文件、启动期 Fail-closed 硬校验、`allow.tools`/`deny.tools`/`allow.rules` 参数约束及 `desktop_batch` 逐步鉴权。
 
-          ### 快速安装
-          - 下载下方 `computer-use-plugin.zip` 解压后：
+          ### 快速安装与一键升级
+          - **已安装 `v2.3.0+` 用户**：直接在 Antigravity 侧边栏打开 **Computer Use 控制台**，点击 **「检查更新」 → 「一键升级至 __TAG__」** 即可自动完成原子热替换并重载服务（也可运行 `run-cli.sh update` / `run-cli.cmd update`）。
+          - **全新安装**：下载下方 `computer-use-plugin.zip` 解压后：
             - **macOS**：双击 `install-macos.command` 或运行 `sh ./install.sh`
             - **Windows**：双击 `install-windows.bat` 或运行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`
 
@@ -140,18 +152,29 @@ jobs:
           ## English (__TAG__)
 
           ### Key Highlights
-          - **100% Pure-Rust Zero-Dependency Native Engine**: Single self-contained binary for `darwin-arm64` (Apple Silicon), `darwin-x64` (Intel Mac), and `win32-x64` (statically linked CRT) — zero Python, zero Rust, and zero VC++ Redistributable required.
-          - **Zero-Screenshot Grounding & Non-Intrusive Background Control**: Native accessibility UI trees (macOS `AXUIElement` / Windows `EnumChildWindows`), OS offline Chinese/English OCR (Apple `Vision.framework` / WinRT `OcrEngine`), Z-ordered 60 FPS multi-app HUD, and embedded persistent Rhai scripting.
-          - **Canvas & Whiteboard Drawing Suite**: Logical-coordinate ruler grid overlay (`annotate_grid` / `grid_step`), `desktop_draw` zero-bow polylines / Catmull-Rom smooth curves / geometric shapes / `drag_box`, and modifier-held drags & wheel zoom (`Shift`, `Alt`, `Space`, `Cmd`/`Ctrl`).
-          - **Built-In Visual Dashboard & One-Click Hot Self-Upgrade**: Native Antigravity MCP App control panel (`ui://computer-use/dashboard.html`) accessible from the sidebar & side-pane `+` menu with one-click update checks, atomic hot self-upgrade, OS permissions status, and HUD controls.
-          - **Smooth Control Suite (File Dialog + Native Menu + Smart App Discovery)**: First-class `desktop_file_dialog` (one-step macOS `NSOpenPanel` & Windows `#32770` multi-file selection without clipboard/IME issues), `desktop_menu` (50ms native menu bar execution), and `desktop_open_app` (subfolder/Chinese alias discovery + blocking popup alerts).
+          - **macOS Electron / Chromium / CEF Dynamic AX Enablement & SkyLight Background Delivery**:
+            - Automatic process-lifetime-keyed (`proc_pidinfo`) `AXManualAccessibility` / `AXEnhancedUserInterface` enablement unlocks native control trees for Chrome, Edge, VS Code, Electron, and CEF desktop apps without PID-reuse aliasing.
+            - Added zero-side-effect `AXWebArea` hit-test flushing for occluded Chromium windows and anonymous container depth exemption so deeply nested DOM trees remain fully inspectable.
+            - Upgraded background delivery with runtime-resolved `SkyLight` SPIs (`SLEventPostToPid`, macOS 15+ `SLSEventAuthenticationMessage` with Sonoma selector guard, and no-raise key-window priming), fixed sibling-window fallback in `find_ax_window`, and added same-PID multi-window background keyboard safety guards.
+          - **Windows Native COM `UI Automation (UIA)`, D3D11 `WGC` Capture & UIPI Detection**:
+            - Added native batched `IUIAutomationCacheRequest` tree scanning and background `Invoke`/`Toggle`/`SelectionItem`/`ValuePattern` actuation (with readback verification) covering WPF, WinUI 3, UWP, Electron, and Chromium apps with static CRT linking and zero runtime dependencies.
+            - Added D3D11 `Windows.Graphics.Capture (WGC)` (hardware + WARP fallback) to automatically take over when `PrintWindow` produces black DirectComposition/DXGI frames without leaking occluding foreground windows.
+            - Added Windows UIPI integrity-level verification returning structured `[REFUSAL:background_uipi_blocked]` before messaging elevated administrator windows.
+          - **Drift-Guarded Stateful Tokens, `desktop_act` Readback & Structured Refusal Contract**:
+            - `desktop_inspect_ui` and `desktop_screenshot` now emit `snapshot_id`, `tree_revision`, per-element `token` (`el_X_Y`), and `capture_id` (`cap_N`), automatically rebasing pure translations while refusing resized windows or vanished controls with structured `[REFUSAL:...]` codes and MCP `structuredContent`.
+            - Added **`desktop_act`** for token-addressed semantic control (`click`, `double_click`, `set_value`, `focus`, `toggle`, `select`) with post-action readback verification.
+          - **Pure-Rust Loopback CDP Bridge & Fail-Closed Policy Sandbox**:
+            - Added **`desktop_browser`** (zero-dependency `TcpStream` RFC 6455 loopback CDP client enforcing literal `127.0.0.1`/`::1`/`localhost`, explicit existing-profile consent, and unique-or-refuse native window binding for `targets`, `inspect`, `navigate`, `click`, `set_value`, and opt-in `eval`).
+            - Added `COMPUTER_USE_POLICY_FILE` JSON/YAML security policy engine with fail-closed startup, allow/deny rules, numeric/string/pattern argument constraints, and per-step `desktop_batch` enforcement.
 
-          ### Quick Install
-          - Download and extract `computer-use-plugin.zip` below:
+          ### Quick Install & One-Click Upgrade
+          - **Existing `v2.3.0+` Users**: Open the built-in **Computer Use** dashboard in Antigravity's sidebar and click **Check Updates → Upgrade to __TAG__** for atomic in-place hot self-upgrade (or run `run-cli.sh update` / `run-cli.cmd update`).
+          - **Fresh Install**: Download and extract `computer-use-plugin.zip` below:
             - **macOS**: Double-click `install-macos.command` or run `sh ./install.sh`
             - **Windows**: Double-click `install-windows.bat` or run `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`
           EOF
           sed -i "s/__TAG__/${TAG_NAME}/g" release_notes.md
+          REL_TITLE="${TAG_NAME} - Electron 动态 AX 唤醒、Windows 原生 UIA/WGC、防漂移令牌与环回 CDP 套件 / Electron Dynamic AX, Windows Native UIA/WGC, Stateful Tokens & Loopback CDP Suite"
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" \
               dist/computer-use-plugin.zip \
@@ -159,13 +182,13 @@ jobs:
               artifacts/computer-use-darwin-x64 \
               artifacts/computer-use-win32-x64.exe \
               --clobber
-            gh release edit "$TAG_NAME" --notes-file release_notes.md
+            gh release edit "$TAG_NAME" --title "$REL_TITLE" --notes-file release_notes.md
           else
             gh release create "$TAG_NAME" \
               dist/computer-use-plugin.zip \
               artifacts/computer-use-darwin-arm64 \
               artifacts/computer-use-darwin-x64 \
               artifacts/computer-use-win32-x64.exe \
-              --title "${TAG_NAME} - 纯 Rust 零依赖原生版 / Pure-Rust Zero-Dependency Release" \
+              --title "$REL_TITLE" \
               --notes-file release_notes.md
           fi

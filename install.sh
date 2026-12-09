@@ -123,5 +123,5 @@ if [ -n "${ANTIGRAVITY_CSRF_TOKEN:-}" ] && command -v curl >/dev/null 2>&1; then
     >/dev/null 2>&1 && printf '%s\n' "Refreshed live Antigravity MCP server (computer-use_computer-use)." || true
 fi
 
-printf '%s\n' "Installed Antigravity plugin (Pure Rust v2.4.0, zero Python required) to: $TARGET_DIR"
+printf '%s\n' "Installed Antigravity plugin (Pure Rust v2.5.0, zero Python required) to: $TARGET_DIR"
 printf '%s\n' "Native binary: $TARGET_BIN"

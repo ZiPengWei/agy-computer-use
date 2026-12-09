@@ -207,9 +207,62 @@ fn tool_definitions() -> Value {
                     "fuzzy": { "type": "boolean", "description": "Allow fuzzy matching fallback (default true)." },
                     "use_ocr": { "type": "boolean", "description": "Allow native offline OCR fallback (default true)." },
                     "activate_first": { "type": "boolean", "description": "Bring target app to foreground before clicking (default false — KEEP FALSE so windows never pop to the top unless the user explicitly asks to raise the window)." },
+                    "snapshot_id": { "type": "string", "description": "Optional snapshot_id returned by desktop_inspect_ui to verify window geometry has not drifted before clicking." },
+                    "element_token": { "type": "string", "description": "Optional element_token (e.g. 'el_3_5') from desktop_inspect_ui to click that exact verified control directly without re-searching." },
                     "show_hud": { "type": "boolean", "description": "Show Z-ordered window HUD & simulated cursor (default true)." }
                 },
                 "required": ["app", "query"]
+            }
+        },
+        {
+            "name": "desktop_act",
+            "description": "Stateful, drift-guarded semantic control actuation (click, double_click, set_value, focus, toggle, select) using element_token/snapshot_id from desktop_inspect_ui or capture_id from desktop_screenshot, with optional post-action readback verification.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["click", "double_click", "set_value", "focus", "toggle", "select", "invoke"],
+                        "description": "Semantic action to perform (default 'click')."
+                    },
+                    "element_token": { "type": "string", "description": "Element token returned by desktop_inspect_ui (e.g. 'el_4_2'). Preferred for stale-safe zero-coordinate background control." },
+                    "snapshot_id": { "type": "string", "description": "Optional snapshot_id returned by desktop_inspect_ui for drift validation." },
+                    "app": { "type": "string", "description": "Target application name, title substring, or numeric window_id (optional when element_token is provided)." },
+                    "element_id": { "type": "integer", "description": "1-based element index from desktop_inspect_ui (used with app/snapshot_id)." },
+                    "capture_id": { "type": "string", "description": "Optional capture_id from desktop_screenshot to verify window/screen geometry hasn't changed before coordinate actuation." },
+                    "x": { "type": "number", "description": "Optional window-local (when app or window capture_id is given) or desktop logical X coordinate." },
+                    "y": { "type": "number", "description": "Optional window-local (when app or window capture_id is given) or desktop logical Y coordinate." },
+                    "value": { "type": "string", "description": "Text value to write when action='set_value'." },
+                    "verify": { "type": "boolean", "description": "Run post-action readback and UI tree revision verification (default true)." },
+                    "show_hud": { "type": "boolean", "description": "Show Z-ordered HUD & virtual cursor (default true)." }
+                }
+            }
+        },
+        {
+            "name": "desktop_browser",
+            "description": "Pure-Rust loopback Chrome DevTools Protocol (CDP) semantic bridge for local Chromium/Edge/Brave/Electron windows (targets, inspect DOM, navigate, click, set_value with readback, or explicit eval). Enforces literal loopback-only endpoints and unique-or-refuse native window binding.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["targets", "status", "inspect", "navigate", "click", "set_value", "eval"],
+                        "description": "Browser CDP operation (default 'targets')."
+                    },
+                    "app": { "type": "string", "description": "Optional native browser or Electron app name / window_id for unique window-to-tab binding." },
+                    "port": { "type": "integer", "description": "Explicit local loopback DevTools debugging port (e.g. 9222)." },
+                    "ws_url": { "type": "string", "description": "Explicit local loopback ws://127.0.0.1:<port>/devtools/... URL." },
+                    "grant_existing_profile": { "type": "boolean", "description": "Explicitly opt in to attach to an existing local browser profile via DevToolsActivePort (default false)." },
+                    "url_contains": { "type": "string", "description": "Filter/disambiguate target tab by URL substring." },
+                    "title_contains": { "type": "string", "description": "Filter/disambiguate target tab by page title substring." },
+                    "url": { "type": "string", "description": "Destination URL for action='navigate'." },
+                    "selector": { "type": "string", "description": "CSS selector for action='click' or 'set_value'." },
+                    "text": { "type": "string", "description": "Visible label/placeholder text fallback for action='click' or 'set_value'." },
+                    "value": { "type": "string", "description": "Value to write for action='set_value' (with post-write readback verification)." },
+                    "expression": { "type": "string", "description": "JavaScript expression for action='eval' (requires allow_eval=true)." },
+                    "allow_eval": { "type": "boolean", "description": "Explicitly permit JavaScript evaluation for action='eval' (default false)." },
+                    "max_elements": { "type": "integer", "description": "Max interactive DOM elements returned by action='inspect' (default 80, max 200)." }
+                }
             }
         },
         {
@@ -299,6 +352,7 @@ fn tool_definitions() -> Value {
                         "description": "Optional keys held during the stroke (e.g. ['shift'], ['alt'], ['space']). Released automatically."
                     },
                     "duration": { "type": "number", "description": "Total stroke duration in seconds (default 0.35)." },
+                    "capture_id": { "type": "string", "description": "Optional capture_id from desktop_screenshot to verify canvas window size has not changed before drawing." },
                     "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default 'left'). Note: 'right' is blocked on background apps so OS Topmost context menus never float above the user's active window; use desktop_menu or hotkey instead." },
                     "show_hud": { "type": "boolean", "description": "Show Z-ordered HUD overlay and simulated cursor trail during drawing (default true)." }
                 }
@@ -306,7 +360,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "desktop_batch",
-            "description": "Execute a multi-step declarative JSON sequence of desktop & multi-app actions in one round-trip (open_app, inspect_ui, find_text, click_text, wait_text, click_element, click, double_click, right_click, move_to, drag_to, draw, draw_path, draw_shape, scroll, write, paste_text, press, key_down, key_up, hotkey, wait_change, wait_stable, sleep, screenshot, clear_hud).",
+            "description": "Execute a multi-step declarative JSON sequence of desktop & multi-app actions in one round-trip (open_app, inspect_ui, find_text, click_text, wait_text, click_element, act, browser, click, double_click, right_click, move_to, drag_to, draw, draw_path, draw_shape, scroll, write, paste_text, press, key_down, key_up, hotkey, wait_change, wait_stable, sleep, screenshot, clear_hud).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -479,6 +533,7 @@ impl McpState {
     }
 
     fn call_tool(&self, name: &str, args: &Value) -> Result<ToolOutput, String> {
+        crate::policy::check_tool_call(name, args)?;
         match name {
             "desktop_dashboard" => {
                 let check_remote = args
@@ -824,17 +879,129 @@ impl McpState {
                     .get("activate_first")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let snapshot_id = args.get("snapshot_id").and_then(Value::as_str);
+                let element_token = args.get("element_token").and_then(Value::as_str);
                 let show_hud = args
                     .get("show_hud")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
 
                 self.action_ctrl.set_hud(show_hud);
+                if let Some(tok) = element_token.filter(|s| !s.trim().is_empty()) {
+                    let act_res = self.action_ctrl.act_element(
+                        if clicks >= 2 { "double_click" } else { "click" },
+                        Some(app),
+                        Some(tok),
+                        snapshot_id,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        true,
+                    )?;
+                    return Ok(vec![text_content_block(
+                        serde_json::to_string_pretty(&act_res).unwrap_or_default(),
+                    )]);
+                }
+                if let Some(sid) = snapshot_id.filter(|s| !s.trim().is_empty()) {
+                    let target = self.action_ctrl.app(app, false, true)?;
+                    let _ = crate::snapshot::global_store()
+                        .validate_and_resolve_snapshot(sid, &target.info())?;
+                }
                 let m = self.action_ctrl.click_text_ex(
                     app, query, button, clicks, occ, mode, fuzzy, use_ocr, activate_first,
                 )?;
                 Ok(vec![text_content_block(
                     serde_json::to_string_pretty(&m).unwrap_or_default(),
+                )])
+            }
+            "desktop_act" => {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("click");
+                let app = args.get("app").and_then(Value::as_str);
+                let element_token = args.get("element_token").and_then(Value::as_str);
+                let snapshot_id = args.get("snapshot_id").and_then(Value::as_str);
+                let element_id = args
+                    .get("element_id")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                let capture_id = args.get("capture_id").and_then(Value::as_str);
+                let x = args.get("x").and_then(Value::as_f64);
+                let y = args.get("y").and_then(Value::as_f64);
+                let value = args.get("value").and_then(Value::as_str);
+                let verify = args.get("verify").and_then(Value::as_bool).unwrap_or(true);
+                let show_hud = args
+                    .get("show_hud")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                self.action_ctrl.set_hud(show_hud);
+                let res = self.action_ctrl.act_element(
+                    action,
+                    app,
+                    element_token,
+                    snapshot_id,
+                    element_id,
+                    capture_id,
+                    x,
+                    y,
+                    value,
+                    verify,
+                )?;
+                Ok(vec![text_content_block(
+                    serde_json::to_string_pretty(&res).unwrap_or_default(),
+                )])
+            }
+            "desktop_browser" => {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("targets");
+                let app = args.get("app").and_then(Value::as_str);
+                let port = args
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .and_then(|p| u16::try_from(p).ok());
+                let ws_url = args.get("ws_url").and_then(Value::as_str);
+                let grant_existing = args
+                    .get("grant_existing_profile")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let url_contains = args.get("url_contains").and_then(Value::as_str);
+                let title_contains = args.get("title_contains").and_then(Value::as_str);
+                let url = args.get("url").and_then(Value::as_str);
+                let selector = args.get("selector").and_then(Value::as_str);
+                let text = args.get("text").and_then(Value::as_str);
+                let value = args.get("value").and_then(Value::as_str);
+                let expression = args.get("expression").and_then(Value::as_str);
+                let allow_eval = args
+                    .get("allow_eval")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let max_elements = args
+                    .get("max_elements")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(80) as usize;
+                let res = self.action_ctrl.browser_action(
+                    action,
+                    app,
+                    port,
+                    ws_url,
+                    grant_existing,
+                    url_contains,
+                    title_contains,
+                    url,
+                    selector,
+                    text,
+                    value,
+                    expression,
+                    allow_eval,
+                    max_elements,
+                )?;
+                Ok(vec![text_content_block(
+                    serde_json::to_string_pretty(&res).unwrap_or_default(),
                 )])
             }
             "desktop_wait_text" => {
@@ -908,16 +1075,19 @@ impl McpState {
                         let _ = self.read_ctrl.check_frame_unchanged(&key, &raw, -1.0);
                     }
                     let mut out_img = raw;
+                    let cap_id = crate::snapshot::global_store()
+                        .record_window_capture(&target.info(), (out_img.width(), out_img.height()));
                     let logical = Some((target.bounds.width, target.bounds.height));
                     let mut summary = format!(
-                        "Captured window \"{}\" (wid={}, pid={}, logical {}x{}, image {}x{})",
+                        "Captured window \"{}\" (wid={}, pid={}, logical {}x{}, image {}x{}) [capture_id={}]",
                         target.owner,
                         target.window_id,
                         target.pid,
                         target.bounds.width,
                         target.bounds.height,
                         out_img.width(),
-                        out_img.height()
+                        out_img.height(),
+                        cap_id
                     );
                     if som {
                         let els = target.elements(120, false);
@@ -946,14 +1116,29 @@ impl McpState {
                     } else {
                         let _ = self.read_ctrl.check_frame_unchanged(&key, &raw, -1.0);
                     }
-                    let logical = self
+                    let win_info = self
                         .read_ctrl
                         .list_windows(false)
                         .into_iter()
-                        .find(|w| w.window_id == wid)
-                        .map(|w| (w.bounds.width, w.bounds.height));
+                        .find(|w| w.window_id == wid);
+                    let logical = win_info.as_ref().map(|w| (w.bounds.width, w.bounds.height));
                     let mut out_img = raw;
-                    let mut meta = format!("Captured window wid={wid} ({}x{})", out_img.width(), out_img.height());
+                    let cap_id = if let Some(ref w) = win_info {
+                        crate::snapshot::global_store()
+                            .record_window_capture(w, (out_img.width(), out_img.height()))
+                    } else {
+                        crate::snapshot::global_store().record_desktop_capture(
+                            None,
+                            self.read_ctrl.screen_size(),
+                            (out_img.width(), out_img.height()),
+                        )
+                    };
+                    let mut meta = format!(
+                        "Captured window wid={wid} ({}x{}) [capture_id={}]",
+                        out_img.width(),
+                        out_img.height(),
+                        cap_id
+                    );
                     if grid {
                         out_img = draw_coordinate_grid(&out_img, logical, grid_step);
                         meta.push_str(&format!(
@@ -995,7 +1180,17 @@ impl McpState {
                         None => Some(self.read_ctrl.screen_size()),
                     };
                     let mut out_img = raw;
-                    let mut meta = format!("Captured desktop {key} ({}x{})", out_img.width(), out_img.height());
+                    let cap_id = crate::snapshot::global_store().record_desktop_capture(
+                        region,
+                        self.read_ctrl.screen_size(),
+                        (out_img.width(), out_img.height()),
+                    );
+                    let mut meta = format!(
+                        "Captured desktop {key} ({}x{}) [capture_id={}]",
+                        out_img.width(),
+                        out_img.height(),
+                        cap_id
+                    );
                     if grid {
                         out_img = draw_coordinate_grid(&out_img, logical, grid_step);
                         meta.push_str(&format!(
@@ -1037,6 +1232,7 @@ impl McpState {
                             .collect()
                     })
                     .unwrap_or_default();
+                let capture_id = args.get("capture_id").and_then(Value::as_str);
                 let show_hud = args
                     .get("show_hud")
                     .and_then(Value::as_bool)
@@ -1046,9 +1242,12 @@ impl McpState {
                 let app_opt = args.get("app").and_then(Value::as_str).filter(|s| !s.is_empty());
                 let (samples, target_label) = if let Some(app_name) = app_opt {
                     let mut target = self.action_ctrl.app(app_name, false, true)?;
+                    self.action_ctrl
+                        .validate_optional_capture(capture_id, Some(&target.info()))?;
                     let n = target.draw_strokes(&strokes, duration, button, &modifiers, None)?;
                     (n, target.owner)
                 } else {
+                    self.action_ctrl.validate_optional_capture(capture_id, None)?;
                     let n = self.action_ctrl.draw_strokes(&strokes, duration, button, &modifiers, None)?;
                     (n, "screen".to_string())
                 };
@@ -1135,6 +1334,7 @@ impl McpState {
 }
 
 pub fn run_mcp_server() -> Result<(), String> {
+    crate::policy::init_global_policy()?;
     updater::cleanup_old_binaries();
     let state = McpState::new();
     let stdin = io::stdin();
@@ -1280,14 +1480,20 @@ pub fn run_mcp_server() -> Result<(), String> {
                             "result": res_obj
                         })
                     }
-                    Err(err_msg) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id_val,
-                        "result": {
-                            "content": [text_content_block(err_msg)],
+                    Err(err_msg) => {
+                        let mut res_obj = json!({
+                            "content": [text_content_block(&err_msg)],
                             "isError": true
+                        });
+                        if let Some(refusal_sc) = crate::refusal::parse_refusal_json(&err_msg) {
+                            res_obj["structuredContent"] = refusal_sc;
                         }
-                    }),
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id_val,
+                            "result": res_obj
+                        })
+                    }
                 }
             }
             other => json!({

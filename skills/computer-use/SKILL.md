@@ -29,7 +29,7 @@ description: >-
      - **按画笔与阶段分组批处理**：例如先集中完成全部「填充」色块，再一次性切换「单线笔」用 `draw_batch` / `desktop_draw(items=[...])` 画完全部轮廓线与细节，**避免每画一笔就开关画笔弹窗**。
      - **无边记（Freeform）速查**：开启顶栏「绘图工具」后，`Button "绘图工具"` 的 `value` 已直接展示当前画笔名（如 `val="填充"`），仅需切换画笔/粗细时才点 `"选取绘图工具"`；底部 `NSPopover` 控件（如「填充」「单线笔」「细」「中」与色板）会自动优先出现在 `inspect_ui` / `elements()` 顶部且坐标精准无截断，选完后**再次点击 `"选取绘图工具"` 收起弹窗即可直接落笔**（仅当 `"选择工具"` 处于激活态即宽度 `>= 24` 时，才点一次底部 `Button "绘图工具"` 切回画笔；切勿在画笔已激活且弹窗已收起时再点 `Button "绘图工具"`，否则会重新展开画笔弹窗）。用「填充」画出闭合色块后，切「选择工具」直接**单次左键**点图形内部即会弹出「填充检查器」选 12 色（**切勿调用「格式 > 显示颜色」**，系统颜色面板在后台不可见；也**严禁右键**）。全程零物理鼠标、零置顶、零顶层浮窗。
 
-## 优先调用方式：插件内置 MCP 工具（`computer-use`，16 个用户工具 + 内置可视化控制台）
+## 优先调用方式：插件内置 MCP 工具（`computer-use`，18 个用户工具 + 内置可视化控制台）
 
 当当前对话已加载 `computer-use` MCP 服务时，**优先直接调用其跨平台工具**：
 
@@ -44,30 +44,34 @@ description: >-
 5. **`desktop_file_dialog(app, paths=None, directory=None, extensions=None, select_folder=false, save_as=None, confirm=true, confirm_label=None)`**（0 图像 Token）  
    一站式直控系统打开/导入/上传/保存文件对话框（macOS `NSOpenPanel`/`NSSavePanel` 与 Windows `#32770`）：支持按 `directory` + `extensions` 批量筛选多文件或显式 `paths`，无剪贴板污染、无输入法串码、跳过列表表头行并自动点击确认按钮。
 6. **`desktop_inspect_ui(app, max_elements=80, include_static_text=false, include_ocr=false)`**（0 图像 Token）  
-   读取目标窗口原生无障碍控件树（优先穿透顶层 `AXSheet`/`AXDialog` 模态面板，并自动在顶部预警同进程前置阻塞弹窗 `[BLOCKING_MODAL_DETECTED]`）；控件为空或传 `include_ocr=true` 时自动附加本机离线中英文 OCR 文本行。
+   读取目标窗口原生无障碍控件树（macOS 自动按进程生命周期唤醒 Electron/Chromium/CEF 应用 `AXManualAccessibility` 并刷新后台 `AXWebArea`；Windows 原生 COM UIA 批量扫描；优先穿透 `AXSheet`/`AXDialog` 模态面板并首行预警 `[BLOCKING_MODAL_DETECTED]`），自动返回防漂移 `snapshot_id` 与每个控件的 `token`（`el_X_Y`）。控件为空或传 `include_ocr=true` 时自动附加本机离线中英文 OCR 文本行。
 7. **`desktop_find_text(app, query, match_mode="contains", fuzzy=true, use_ocr=true)`**（0 图像 Token）  
    混合搜索窗口文字（支持 `|` 或查询如 `"确定|提交|OK"`）：先查控件树（~15ms，0 截屏），未命中时在本地内存抓单窗图跑原生离线中英文 OCR 并返回字符级紧致中心坐标，完全不向大模型发送图片。
-8. **`desktop_click_text(app, query, button="left", clicks=1, occurrence=0, match_mode="contains", fuzzy=true, use_ocr=true, activate_first=false, show_hud=true)`**（0 图像 Token）  
-   一步完成找字 + 后台无抢占点击（带窗口内 60 FPS 模拟 AI 光标与 Z 轴层级控制标识，硬锁不移动用户物理鼠标；遇 Qt/CEF 自绘按钮不响应后台点击时传 `activate_first=true`）。
-9. **`desktop_wait_text(app, query, timeout=8.0, poll_interval=0.3, match_mode="contains", fuzzy=true, use_ocr=true)`**（0 图像 Token）  
-   本地轮询等待指定文字出现（如 `"已完成|成功|失败"`），零截图消耗。
-10. **`desktop_screenshot(app=None, window_id=None, region=None, annotate_som=false, annotate_grid=false, grid_step=100, skip_if_unchanged=false, diff_threshold=0.4, max_width=1440)`**  
-    - 传 `app="Calculator"` 或 `window_id` 时，**直接按窗口句柄后台截屏**，即使该应用被用户压在其他窗口底层也能清晰看到完整内容。
+8. **`desktop_click_text(app, query, button="left", clicks=1, occurrence=0, match_mode="contains", fuzzy=true, use_ocr=true, activate_first=false, snapshot_id=None, element_token=None, show_hud=true)`**（0 图像 Token）  
+   一步完成找字 + 后台无抢占点击（可传入 `snapshot_id`/`element_token` 防漂移校验；硬锁不移动物理鼠标；遇 Qt/CEF 自绘按钮不响应后台点击时传 `activate_first=true`）。
+9. **`desktop_act(action="click", element_token=None, snapshot_id=None, app=None, element_id=None, capture_id=None, x=None, y=None, value=None, verify=true, show_hud=true)`**（0 图像 Token）  
+   基于 `element_token` / `snapshot_id` / `capture_id` 的防漂移精准语义操控（`click`/`double_click`/`set_value`/`focus`/`toggle`/`select`），自动校验窗口是否缩放或控件是否消失，并在动作后回读确认结果；遇多窗口冲突、过期快照或 Windows UIPI 提权限制时返回标准结构化拒绝码 `[REFUSAL:...]`。
+10. **`desktop_browser(action="targets", app=None, port=None, ws_url=None, grant_existing_profile=false, url_contains=None, title_contains=None, url=None, selector=None, text=None, value=None, expression=None, allow_eval=false, max_elements=80)`**（0 图像 Token）  
+    纯 Rust 零依赖环回 CDP（`127.0.0.1`）浏览器/Electron 语义桥接：支持 `targets`、`inspect`（提取 DOM 交互元素与 CSS 选择器）、`navigate`、`click`、`set_value`（带回读确认）与显式 `eval`；强制唯一窗口绑定与显式 Profile 授权门控。
+11. **`desktop_wait_text(app, query, timeout=8.0, poll_interval=0.3, match_mode="contains", fuzzy=true, use_ocr=true)`**（0 图像 Token）  
+    本地轮询等待指定文字出现（如 `"已完成|成功|失败"`），零截图消耗。
+12. **`desktop_screenshot(app=None, window_id=None, region=None, annotate_som=false, annotate_grid=false, grid_step=100, skip_if_unchanged=false, diff_threshold=0.4, max_width=1440)`**  
+    - 传 `app="Calculator"` 或 `window_id` 时，**直接按窗口句柄后台截屏**（Windows 支持 `PrintWindow` 黑屏自动切换 D3D11 `WGC` 捕获），返回防漂移 `capture_id`。
     - 传 `annotate_som=true` 自动在图上叠加纯 Rust 绘制的 `[1][2]` Set-of-Marks 编号与控件表；传 `annotate_grid=true`（可配 `grid_step=50..200`）叠加**逻辑坐标标尺网格**，供画板/白板直接按坐标落笔；传 `skip_if_unchanged=true` 在帧差 `<= diff_threshold%` 时跳过发图以省 Token。
-11. **`desktop_draw(shape="path", app=None, items=None, strokes=None, points=None, closed=false, smooth_curve=false, from=None, to=None, x=None, y=None, width=None, height=None, cx=None, cy=None, radius=None, rx=None, ry=None, modifiers=[], duration=0.35, button="left", show_hud=true)`**  
-    专用于设计画板、白板与修图软件的无弧度精准连续笔触绘制：支持单图形（`path`、`smooth_curve=true`、`line`、`rect`、`rounded_rect`、`circle`、`ellipse`、`arrow`、`drag_box`）以及 **`items=[...]` / `strokes=[...]` 单次批量绘制多条曲线与复合图形**，全程静默原位后台绘笔、绝不移动物理鼠标且绝不置顶窗口。
-12. **`desktop_batch(steps, app=None, show_hud=true)`**  
-    一轮执行多步声明式 JSON 桌面动作序列（支持 `open_app`、`activate_app`、`quit_app`、`menu`/`click_menu`、`file_dialog`、`inspect_ui`、`find_text`、`click_text`、`wait_text`、`click_element`、`click`、`double_click`、`right_click`、`move_to`、`drag_to`、`draw`/`draw_path`/`draw_shape`、`scroll`、`write`、`paste_text`、`press`、`key_down`、`key_up`、`hotkey`、`wait_change`、`wait_stable`、`sleep`、`screenshot`、`clear_hud`），每步可指定不同的 `app` 实现多应用编排。
-13. **`desktop_exec(code, session_id="default", show_hud=true)`**  
+13. **`desktop_draw(shape="path", app=None, items=None, strokes=None, points=None, closed=false, smooth_curve=false, from=None, to=None, x=None, y=None, width=None, height=None, cx=None, cy=None, radius=None, rx=None, ry=None, modifiers=[], duration=0.35, capture_id=None, button="left", show_hud=true)`**  
+    专用于设计画板、白板与修图软件的无弧度精准连续笔触绘制：支持单图形（`path`、`smooth_curve=true`、`line`、`rect`、`rounded_rect`、`circle`、`ellipse`、`arrow`、`drag_box`）以及 **`items=[...]` / `strokes=[...]` 单次批量绘制多条曲线与复合图形**（支持传 `capture_id` 校验画板尺寸未变化），全程静默原位后台绘笔、绝不移动物理鼠标且绝不置顶窗口。
+14. **`desktop_batch(steps, app=None, show_hud=true)`**  
+    一轮执行多步声明式 JSON 桌面动作序列（支持 `open_app`、`activate_app`、`quit_app`、`menu`/`click_menu`、`file_dialog`、`inspect_ui`、`find_text`、`click_text`、`wait_text`、`click_element`、`act`、`set_value`、`browser`、`click`、`double_click`、`right_click`、`move_to`、`drag_to`、`draw`/`draw_path`/`draw_shape`、`scroll`、`write`、`paste_text`、`press`、`key_down`、`key_up`、`hotkey`、`wait_change`、`wait_stable`、`sleep`、`screenshot`、`clear_hud`），每步受安全策略引擎独立鉴权。
+15. **`desktop_exec(code, session_id="default", show_hud=true)`**  
     在纯 Rust 内嵌 **Rhai 脚本沙箱**中执行代码（同一 `session_id` 自动持久保留变量与多应用句柄，零 Python 依赖）：
     - 全局函数：`app(name)`、`app_bg(name, bg)`、`open_app(name)`、`activate_app(name)`、`quit_app(name)`、`windows()`、`active_app()`、`screen_size()`、`screenshot()`、`screenshot_grid(step)`、`screenshot_app(name)`、`inspect_ui(app)`、`find_text(app, q)`、`click_text(app, q)`、`wait_text(app, q, timeout)`、`click(x, y)`、`double_click(x, y)`、`right_click(x, y)`、`move_to(x, y)`、`drag_to(x, y)`、`scroll(n)`、`write(text)`、`paste_text(text)`、`press(key)`、`key_down(key)`、`key_up(key)`、`hotkey(k1, k2)`、`sleep(sec)`、`sleep_ms(ms)`、`run_shell(cmd)`、`set_hud(b)`、`clear_hud()`、`set_smooth_move(b)`、`log(val)`、`print(val)`、`display(img)`。
     - `AppTarget` 句柄方法：`info()`、`screenshot()`、`screenshot_grid(step)`、`inspect_ui()`、`elements()`、`click_element(id)`、`find_text(q)`、`click_text(q)`、`wait_text(q, timeout)`、`find_icon(path)`、`click_icon(path)`、`click_menu(m1, m2)`、`click_menu(m1, m2, m3)`、`click_menu(path_arr)`、`file_dialog_dir(dir, confirm)`、`file_dialog_files(paths, confirm)`、`click(x, y)`、`double_click(x, y)`、`right_click(x, y)`（仅前台窗口可用）、`move_to(x, y)`、`drag_to(x, y)`、`drag_to_mod(x, y, mod)`、`draw_path(pts)`、`draw_path_closed(pts, closed)`、`draw_curve(pts, closed)`、`draw_line(x1,y1,x2,y2)`、`draw_rect(x,y,w,h)`、`draw_rounded_rect(x,y,w,h,r)`、`draw_circle(cx,cy,r)`、`draw_ellipse(cx,cy,rx,ry)`、`draw_arrow(x1,y1,x2,y2)`、`draw_batch(items)`、`drag_box(x1,y1,x2,y2,mod)`、`scroll(n)`、`scroll_mod(n, mod)`、`write(text)`、`paste_text(text)`、`press(key)`、`key_down(key)`、`key_up(key)`、`hotkey(k1, k2)`、`activate()`、`clear_hud()`。
-    - **硬锁零物理鼠标抢占 + Z 轴跟随 HUD**：操控期间**完全不动用户物理鼠标**，仅在受控 App 窗口范围内驱动 60 FPS 模拟 AI 光标并经后台事件/无障碍投递（macOS `AXUIElement` + `CGEventPostToPid`；Windows `PostMessageW`）；每个受控 App 悬浮层绑定在该窗口 Z 轴正上方，并自动从截屏中隐藏。
-14. **`desktop_close_session(session_id="default")`**  
+    - **硬锁零物理鼠标抢占 + Z 轴跟随 HUD**：操控期间**完全不动用户物理鼠标**，仅在受控 App 窗口范围内驱动 60 FPS 模拟 AI 光标并经后台事件/无障碍投递（macOS `AXUIElement` + SkyLight `SLEventPostToPid`；Windows COM UIA + `PostMessageW`）；每个受控 App 悬浮层绑定在该窗口 Z 轴正上方，并自动从截屏中隐藏。
+16. **`desktop_close_session(session_id="default")`**  
     任务结束后清理持久会话变量并收起悬浮控制层。
-15. **`desktop_dashboard(check_remote=true)`**（可视化控制台 MCP App，亦可在侧边栏 / 右侧面板 `+` 菜单直接点击 **Computer Use** 打开）  
+17. **`desktop_dashboard(check_remote=true)`**（可视化控制台 MCP App，亦可在侧边栏 / 右侧面板 `+` 菜单直接点击 **Computer Use** 打开）  
     打开内置商务简约风格控制台面板，展示当前版本、系统权限状态、HUD 运行状态及 GitHub Release 说明，提供 **「检查更新」**、**「一键升级」**、**「重新安装」**、**「热重载服务」** 与 **「收起 HUD」** 交互按钮。
-16. **`desktop_update(action="check", force=false)`**  
+18. **`desktop_update(action="check", force=false)`**  
     查询最新 GitHub Release 版本（`action="check"`）或执行纯 Rust 零依赖一键热升级（`action="upgrade"`，自动下载、校验签名、原子替换二进制与技能文件并热重启旧进程）。
 
 ---

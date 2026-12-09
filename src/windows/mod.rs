@@ -1,5 +1,7 @@
 pub mod hud;
 pub mod ocr;
+pub mod uia;
+pub mod wgc;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -517,9 +519,27 @@ pub fn screenshot_window(window_id: u64) -> Result<RgbaImage, String> {
         DeleteDC(mem_dc);
         ReleaseDC(hwnd, hwnd_dc);
 
-        if rows > 0 {
+        if rows > 0 && !is_effectively_black_bgra(&buf) {
             return bgra_to_rgba_image(w as u32, h as u32, buf);
         }
+    }
+    // PrintWindow failed or returned a blank DirectComposition/DXGI frame -> try WGC.
+    if let Ok(wgc_img) = wgc::capture_window_wgc(window_id) {
+        return Ok(wgc_img);
+    }
+    // Only fall back to screen-region BitBlt when the window is NOT occluded,
+    // so an occluding foreground window is never mistaken for the background target.
+    let occluded = list_windows(true, 0)
+        .into_iter()
+        .find(|win| win.window_id == window_id)
+        .map(|win| win.occluded)
+        .unwrap_or(false);
+    if occluded {
+        return Err(crate::refusal::refusal_err(
+            crate::refusal::RefusalCode::BackgroundOccluded,
+            format!("Window wid={window_id} is occluded and both PrintWindow and WGC failed to capture it"),
+            "Use desktop_inspect_ui (UIA tree works even while occluded) or uncover the window",
+        ));
     }
     screenshot(Some(Bounds {
         x: r.left,
@@ -527,6 +547,26 @@ pub fn screenshot_window(window_id: u64) -> Result<RgbaImage, String> {
         width: w,
         height: h,
     }))
+}
+
+fn is_effectively_black_bgra(buf: &[u8]) -> bool {
+    let pixel_count = buf.len() / 4;
+    if pixel_count == 0 {
+        return true;
+    }
+    let step = (pixel_count / 2048).max(1);
+    let mut sampled = 0usize;
+    let mut non_black = 0usize;
+    let mut i = 0usize;
+    while i < pixel_count {
+        let off = i * 4;
+        sampled += 1;
+        if buf[off] != 0 || buf[off + 1] != 0 || buf[off + 2] != 0 {
+            non_black += 1;
+        }
+        i += step;
+    }
+    sampled > 0 && (non_black * 200) < sampled
 }
 
 static ZERO_UIA_CACHE: OnceLock<Mutex<HashMap<u64, (u32, Instant)>>> = OnceLock::new();
@@ -575,6 +615,14 @@ pub fn scan_window_elements(
     let hwnd = window_id as HWND;
     if hwnd == 0 {
         return Vec::new();
+    }
+    // Stage 1: Native Windows COM UI Automation (covers WPF, WinUI3, UWP, Electron, Chromium, Win32).
+    let uia_els = uia::scan_uia_elements(window_id, bounds, max_elements, include_static_text);
+    if !uia_els.is_empty() {
+        if let Ok(mut map) = zero_uia_cache().lock() {
+            map.remove(&window_id);
+        }
+        return uia_els;
     }
     struct ChildCtx {
         bounds: Bounds,
@@ -664,6 +712,10 @@ pub fn scan_window_elements(
                     center: Point { x: lx + lw / 2, y: ly + lh / 2 },
                     screen_bounds: Bounds { x: gx, y: gy, width: gw, height: gh },
                     screen_center: Point { x: gx + gw / 2, y: gy + gh / 2 },
+                    token: String::new(),
+                    enabled: None,
+                    selected: None,
+                    actions: Vec::new(),
                 });
             }
         }
@@ -803,6 +855,15 @@ pub fn post_click_in_window(
     if window_id == 0 {
         return Err("No target application window resolved (window_id=0); specify 'app' so the physical mouse is never hijacked.".into());
     }
+    uia::check_uipi_for_window(window_id)?;
+
+    if button.eq_ignore_ascii_case("left")
+        && mk_mods == 0
+        && clicks <= 1
+        && uia::uia_click_at_point(window_id, gx, gy, clicks)
+    {
+        return Ok(());
+    }
 
     let (dn_msg, up_msg, mk) = wm_btn_msgs(button)?;
     let (th, cx, cy) = resolve_child_client_xy(window_id as HWND, gx, gy);
@@ -846,6 +907,7 @@ pub fn post_mouse_down_up(
     if window_id == 0 {
         return Err("No target application window resolved (window_id=0); specify 'app' so the physical mouse is never hijacked.".into());
     }
+    uia::check_uipi_for_window(window_id)?;
     let (dn_msg, up_msg, mk) = wm_btn_msgs(button)?;
     let (th, cx, cy) = resolve_child_client_xy(window_id as HWND, gx, gy);
     unsafe {
@@ -882,6 +944,7 @@ pub fn post_scroll_in_window(
     if window_id == 0 {
         return Err("No target application window resolved (window_id=0); specify 'app' so the physical mouse is never hijacked.".into());
     }
+    uia::check_uipi_for_window(window_id)?;
     let (th, _, _) = resolve_child_client_xy(window_id as HWND, gx, gy);
     let lp = make_lparam(gx.round() as i32, gy.round() as i32);
     unsafe {
@@ -979,6 +1042,9 @@ pub fn post_key_press(
     if !use_physical && window_id == 0 {
         return Err("No target application window resolved (window_id=0); specify 'app' so the physical keyboard is never hijacked.".into());
     }
+    if !use_physical {
+        uia::check_uipi_for_window(window_id)?;
+    }
     let vk = vk_for_name(key)?;
     for i in 0..presses.max(1) {
         unsafe {
@@ -1002,6 +1068,9 @@ pub fn post_key_press(
 pub fn post_hotkey(window_id: u64, keys: &[String], use_physical: bool) -> Result<(), String> {
     if !use_physical && window_id == 0 {
         return Err("No target application window resolved (window_id=0); specify 'app' so the physical keyboard is never hijacked.".into());
+    }
+    if !use_physical {
+        uia::check_uipi_for_window(window_id)?;
     }
     let mut vks = Vec::with_capacity(keys.len());
     for k in keys {
@@ -1068,6 +1137,14 @@ pub fn post_write_text(
 ) -> Result<(), String> {
     if !use_physical && window_id == 0 {
         return Err("No target application window resolved (window_id=0); specify 'app' so the physical keyboard is never hijacked.".into());
+    }
+    if !use_physical {
+        uia::check_uipi_for_window(window_id)?;
+        if let Some(outcome) = uia::uia_set_value_in_window(window_id, text, None) {
+            if outcome.value_verified {
+                return Ok(());
+            }
+        }
     }
     for ch in text.chars() {
         if ch == '\n' {

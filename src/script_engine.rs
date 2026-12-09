@@ -78,6 +78,7 @@ pub fn execute_batch(
             .to_lowercase();
 
         let step_app = val_str(step, "app").or(default_app);
+        crate::policy::check_batch_step(&action, step, step_app)?;
 
         let get_or_open_target = |name: &str,
                                   cache: &mut HashMap<String, AppTarget>,
@@ -186,21 +187,113 @@ pub fn execute_batch(
                 ));
             }
             "click_element" => {
-                let name = step_app.ok_or_else(|| format!("step #{idx} click_element requires 'app'"))?;
-                let el_id = val_u32(step, "id", 0) as usize;
-                let button = val_str(step, "button").unwrap_or("left");
-                let clicks = val_u32(step, "clicks", 1);
-                let mut target = get_or_open_target(name, &mut app_cache, false, true)?;
-                let el = target.click_element(el_id, button, clicks)?;
-                app_cache.insert(name.to_string(), target);
+                let el_token = val_str(step, "element_token");
+                let snap_id = val_str(step, "snapshot_id");
+                if let Some(tok) = el_token {
+                    let clicks = val_u32(step, "clicks", 1);
+                    let res = ctrl.act_element(
+                        if clicks >= 2 { "double_click" } else { "click" },
+                        step_app,
+                        Some(tok),
+                        snap_id,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        true,
+                    )?;
+                    logs.push(format!(
+                        "[#{idx}] click_element(token={tok}) -> {} via {}",
+                        res.app, res.delivered_via
+                    ));
+                } else {
+                    let name = step_app.ok_or_else(|| format!("step #{idx} click_element requires 'app'"))?;
+                    let el_id = val_u32(step, "id", 0) as usize;
+                    let button = val_str(step, "button").unwrap_or("left");
+                    let clicks = val_u32(step, "clicks", 1);
+                    let mut target = get_or_open_target(name, &mut app_cache, false, true)?;
+                    if let Some(sid) = snap_id {
+                        let _ = crate::snapshot::global_store()
+                            .validate_and_resolve_snapshot(sid, &target.info())?;
+                    }
+                    let el = target.click_element(el_id, button, clicks)?;
+                    app_cache.insert(name.to_string(), target);
+                    logs.push(format!(
+                        "[#{idx}] click_element({name}, [{el_id}]) -> {} \"{}\"",
+                        el.role, el.label
+                    ));
+                }
+            }
+            "act" | "set_value" => {
+                let act_name = if action == "set_value" {
+                    "set_value"
+                } else {
+                    val_str(step, "act").or_else(|| val_str(step, "sub_action")).unwrap_or("click")
+                };
+                let el_token = val_str(step, "element_token");
+                let snap_id = val_str(step, "snapshot_id");
+                let cap_id = val_str(step, "capture_id");
+                let el_id = step.get("element_id").or_else(|| step.get("id")).and_then(Value::as_u64).map(|n| n as usize);
+                let x = step.get("x").and_then(Value::as_f64);
+                let y = step.get("y").and_then(Value::as_f64);
+                let value = step.get("value").or_else(|| step.get("text")).and_then(Value::as_str);
+                let verify = val_bool(step, "verify", true);
+                let res = ctrl.act_element(
+                    act_name,
+                    step_app,
+                    el_token,
+                    snap_id,
+                    el_id,
+                    cap_id,
+                    x,
+                    y,
+                    value,
+                    verify,
+                )?;
                 logs.push(format!(
-                    "[#{idx}] click_element({name}, [{el_id}]) -> {} \"{}\"",
-                    el.role, el.label
+                    "[#{idx}] act({act_name}, {}) -> via={}, verified_change={}",
+                    res.app, res.delivered_via, res.verified_change
                 ));
+            }
+            "browser" => {
+                let b_act = val_str(step, "browser_action")
+                    .or_else(|| val_str(step, "sub_action"))
+                    .unwrap_or("inspect");
+                let port = step.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok());
+                let ws_url = val_str(step, "ws_url");
+                let grant_existing = val_bool(step, "grant_existing_profile", false);
+                let url_contains = val_str(step, "url_contains");
+                let title_contains = val_str(step, "title_contains");
+                let url = val_str(step, "url");
+                let selector = val_str(step, "selector");
+                let text = val_str(step, "text");
+                let value = step.get("value").and_then(Value::as_str);
+                let expression = val_str(step, "expression");
+                let allow_eval = val_bool(step, "allow_eval", false);
+                let max_el = val_u32(step, "max_elements", 80) as usize;
+                let res = ctrl.browser_action(
+                    b_act,
+                    step_app,
+                    port,
+                    ws_url,
+                    grant_existing,
+                    url_contains,
+                    title_contains,
+                    url,
+                    selector,
+                    text,
+                    value,
+                    expression,
+                    allow_eval,
+                    max_el,
+                )?;
+                logs.push(format!("[#{idx}] browser({b_act}) -> {res}"));
             }
             "click" | "double_click" | "right_click" => {
                 let x = val_f64(step, "x", 0.0);
                 let y = val_f64(step, "y", 0.0);
+                let cap_id = val_str(step, "capture_id");
                 let button = if action == "right_click" {
                     "right"
                 } else {
@@ -213,10 +306,12 @@ pub fn execute_batch(
                 };
                 if let Some(name) = step_app {
                     let mut target = get_or_open_target(name, &mut app_cache, false, true)?;
+                    ctrl.validate_optional_capture(cap_id, Some(&target.info()))?;
                     target.click(x, y, button, clicks, 70)?;
                     app_cache.insert(name.to_string(), target);
                     logs.push(format!("[#{idx}] {action}({name}, {x}, {y})"));
                 } else {
+                    ctrl.validate_optional_capture(cap_id, None)?;
                     ctrl.click(x, y, button, clicks, 70)?;
                     logs.push(format!("[#{idx}] {action}({x}, {y})"));
                 }
@@ -263,12 +358,15 @@ pub fn execute_batch(
                 let dur = val_f64(step, "duration", default_dur);
                 let button = val_str(step, "button").unwrap_or("left");
                 let modifiers = val_string_list(step, "modifiers");
+                let cap_id = val_str(step, "capture_id");
                 if let Some(name) = step_app {
                     let mut target = get_or_open_target(name, &mut app_cache, false, true)?;
+                    ctrl.validate_optional_capture(cap_id, Some(&target.info()))?;
                     let n = target.draw_strokes(&strokes, dur, button, &modifiers, None)?;
                     app_cache.insert(name.to_string(), target);
                     logs.push(format!("[#{idx}] draw({name}, shape={shape}, strokes={}, samples={n})", strokes.len()));
                 } else {
+                    ctrl.validate_optional_capture(cap_id, None)?;
                     let n = ctrl.draw_strokes(&strokes, dur, button, &modifiers, None)?;
                     logs.push(format!("[#{idx}] draw(screen, shape={shape}, strokes={}, samples={n})", strokes.len()));
                 }

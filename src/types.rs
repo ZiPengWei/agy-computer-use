@@ -82,6 +82,14 @@ pub struct UiElement {
     pub center: Point,
     pub screen_bounds: Bounds,
     pub screen_center: Point,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -103,6 +111,10 @@ pub struct TextMatch {
     pub role: String,
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub element_id: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub element_token: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub snapshot_id: String,
     pub score: f64,
     pub bounds: Bounds,
     pub center: Point,

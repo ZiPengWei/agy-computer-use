@@ -3,7 +3,7 @@
   <h1>Computer Use</h1>
   <p><strong>Cross-Platform Pure-Rust Zero-Dependency Desktop Control Plugin for Antigravity</strong></p>
   <p>No Python · No Rust Required · No Browser Sandbox · Zero External API Keys · Native macOS &amp; Windows</p>
-  <p>v2.4.0 | Pure Rust Native Binary | MIT License | Antigravity 2.0+ | macOS (arm64/x64) &amp; Windows (x64)</p>
+  <p>v2.5.0 | Pure Rust Native Binary | MIT License | Antigravity 2.0+ | macOS (arm64/x64) &amp; Windows (x64)</p>
   <p><a href="README.md">简体中文</a> | <strong>English</strong></p>
   <p>
     <a href="#option-1-one-prompt-agent-auto-install-recommended">Agent Auto-Install</a> |
@@ -86,7 +86,7 @@ No client restart is needed. **Computer Use** appears immediately in the Antigra
 
 ## Built-in MCP Tools & Capabilities
 
-When enabled, the plugin exposes the `computer-use` skill and the Pure-Rust Stdio MCP server `computer-use` (**16 tools** + **Built-In Visual Control Panel**):
+When enabled, the plugin exposes the `computer-use` skill and the Pure-Rust Stdio MCP server `computer-use` (**18 tools** + **Built-In Visual Control Panel**):
 
 | Tool | Description |
 | :--- | :--- |
@@ -95,11 +95,13 @@ When enabled, the plugin exposes the `computer-use` skill and the Pure-Rust Stdi
 | `desktop_open_app` | **Smart App Launch**: resolve & launch apps by Chinese/English alias or bundle ID (searches `/Applications/<subfolder>/*.app` & Windows Start Menu) and immediately report front blocking popups |
 | `desktop_menu` | **Native Menu Bar (~50ms)**: list or trigger macOS `AXMenuBar` / Win32 `HMENU` items (`["File", "Import"]`) directly with zero coordinates |
 | `desktop_file_dialog` | **One-Step File Dialog Driver**: deterministically drive macOS `NSOpenPanel`/`NSSavePanel` & Windows `#32770` dialogs (single/multi-file by paths or directory + extension filter, zero clipboard/IME interference) |
-| `desktop_inspect_ui` | **Zero image tokens**: inspect native accessibility control trees (prioritizing open `AXSheet` dialogs and flagging front blocking popups `[BLOCKING_MODAL_DETECTED]`) + optional offline OCR |
+| `desktop_inspect_ui` | **Zero image tokens**: inspect native accessibility trees (auto-enables macOS Electron/Chromium/CEF AX trees, native Windows COM UIA batched scanning, returns drift-guarded `snapshot_id` & `token` per element) + optional offline OCR |
 | `desktop_find_text` | **Zero image tokens**: hybrid AX/UIA (~15ms) + native offline OCR text search (supports `\|` OR queries) |
-| `desktop_click_text` | **Zero image tokens**: locate UI text and click in the background in 1 round-trip (zero physical mouse hijack) |
+| `desktop_click_text` | **Zero image tokens**: locate UI text and click in the background in 1 round-trip (supports `snapshot_id`/`element_token` drift guard, zero physical mouse hijack) |
+| `desktop_act` | **Stateful Semantic Actuation**: execute drift-guarded `click`, `double_click`, `set_value`, `focus`, `toggle`, or `select` via `element_token`/`snapshot_id`/`capture_id` with post-action readback verification |
+| `desktop_browser` | **Pure-Rust Loopback CDP Bridge**: zero-dependency local `127.0.0.1` Chrome/Edge/Brave/Electron DevTools bridge (`targets`, `inspect`, `navigate`, `click`, `set_value`, `eval`) with explicit profile consent & unique-or-refuse window binding |
 | `desktop_wait_text` | **Zero image tokens**: poll locally until target UI text appears |
-| `desktop_screenshot` | Capture desktop, region, or occluded app window (~110ms) with optional `annotate_som=true` Set-of-Marks, `annotate_grid=true` **logical coordinate ruler grid**, & `skip_if_unchanged=true` dedup |
+| `desktop_screenshot` | Capture desktop, region, or occluded app window (Windows auto-upgrades black DirectComposition `PrintWindow` frames to D3D11 WGC), returning `capture_id` with optional `annotate_som=true`, `annotate_grid=true`, & `skip_if_unchanged=true` |
 | `desktop_draw` | **Canvas & Whiteboard Drawing**: zero-bow multi-point strokes, Catmull-Rom smooth curves, lines/rects/rounded rects/circles/ellipses/arrows, and modifier-constrained `drag_box` (`Shift`/`Alt`/`Space`) |
 | `desktop_batch` | Execute a multi-step declarative JSON sequence of desktop, canvas drawing, & multi-app actions in one round-trip |
 | `desktop_exec` | Run embedded **Rhai** scripts in a persistent `session_id` with `app()`, `click_text()`, `draw_path()`, `screenshot_grid()`, `log()`, `display()` — zero Python required |
@@ -110,7 +112,9 @@ When enabled, the plugin exposes the `computer-use` skill and the Pure-Rust Stdi
 ### Key Highlights
 - **Built-In Visual Dashboard & One-Click Hot Self-Upgrade**: Powered by Antigravity MCP Apps (`ui://computer-use/dashboard.html`), open the **Computer Use** panel directly from the sidebar, right `+` menu, or chat to view permissions/HUD status and click **Check Updates / Upgrade Now** for atomic download, verification, hot swap, and live MCP server reload (also available via `computer-use cli update`).
 - **100% Pure Rust, Zero Runtime Dependencies**: One native binary powers the MCP server, 60 FPS native HUD overlay daemon, and CLI — millisecond startup, minimal footprint, zero Python or `.venv` setup errors.
-- **Zero-Screenshot Semantic Grounding (5–15× Faster, 80%–95% Fewer Tokens)**: Direct native accessibility tree scanning (macOS `AXUIElement` / Windows `EnumChildWindows`), zero-dependency OS offline Chinese/English OCR (macOS Apple `Vision.framework` ~51ms warm; Windows 10/11 native WinRT `OcrEngine`), pure-Rust coarse-to-fine ZNCC icon template matching, frame-diff dedup, and built-in bitmap Set-of-Marks `[1][2]` overlays.
+- **Zero-Screenshot Semantic Grounding (5–15× Faster, 80%–95% Fewer Tokens)**: Native accessibility scanning with automatic macOS Electron/Chromium/CEF `AXManualAccessibility` enablement & background `AXWebArea` flush, native Windows COM `UI Automation (UIA)` batched scanning + D3D11 `Windows Graphics Capture (WGC)` fallback, zero-dependency OS offline Chinese/English OCR (Apple `Vision.framework` / Windows WinRT `OcrEngine`), pure-Rust ZNCC icon matching, and Set-of-Marks `[1][2]` overlays.
+- **Drift-Guarded Stateful Tokens & Exact Background Safety**: `snapshot_id`/`element_token`/`capture_id` prevent stale clicks when windows resize or modals close; structured refusal codes (`snapshot_stale`, `capture_stale`, `background_unavailable`, `background_uipi_blocked`, `cdp_not_bound`, `policy_denied`), macOS SkyLight delivery + same-PID multi-window keyboard guards, and Windows UIPI elevation checks prevent silent mis-clicks or input leaks.
+- **Pure-Rust Loopback CDP Bridge & Policy Sandbox**: `desktop_browser` bridges native windows to local loopback DevTools endpoints with unique-or-refuse tab binding; `COMPUTER_USE_POLICY_FILE` enforces fail-closed JSON/YAML tool allow/deny rules and argument constraints.
 - **Designer Canvas & Whiteboard Suite**: Overlay Retina/DPI-aware logical coordinate grids (`annotate_grid=true`) on blank artboards, draw multi-point strokes, Catmull-Rom smooth curves, geometric shapes, arrows, and modifier-held drags/zooms (`Shift+drag`, `Alt+drag`, `Space+drag` pan, `Cmd/Ctrl+scroll` zoom) with guaranteed modifier release.
 - **Zero Physical Mouse Hijack & Non-Intrusive Background Control**: By default, AI never moves your real physical cursor, never steals foreground focus (`open -g -a` / `start /min`), and never clobbers your clipboard — keep working in any foreground app while AI controls target apps in the background.
 - **Window-Scoped Simulated AI Cursor & True Z-Order Layering**: Each controlled app gets its own in-window 60 FPS simulated AI cursor (strictly clipped inside window bounds), glowing border, and top-left pill badge anchored directly above that specific window (`NSNormalWindowLevel` + `orderWindow:relativeTo:` on macOS; non-topmost `SetWindowPos` on Windows). Covered apps keep their HUD underneath foreground windows.

@@ -1,11 +1,15 @@
 #![allow(unexpected_cfgs)]
 #![recursion_limit = "256"]
 
+mod cdp;
 mod cli;
 mod controller;
 mod hud_client;
 mod mcp;
+mod policy;
+mod refusal;
 mod script_engine;
+mod snapshot;
 mod types;
 mod updater;
 mod vision_tools;

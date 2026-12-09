@@ -21,11 +21,36 @@ use crate::vision_tools::{
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InspectResult {
     pub window: WindowInfo,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub snapshot_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tree_revision: String,
     pub element_count: usize,
     pub elements: Vec<UiElement>,
     pub summary: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ocr_lines: Vec<OcrLine>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActResult {
+    pub ok: bool,
+    pub action: String,
+    pub app: String,
+    pub window_id: u64,
+    pub delivered_via: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub element_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub readback_value: Option<String>,
+    pub value_verified: bool,
+    pub verified_change: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_snapshot_id: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -297,17 +322,20 @@ mod plat {
 
     pub fn post_key_hold(
         pid: u32,
-        _window_id: u64,
+        window_id: u64,
         key: &str,
         down: bool,
         use_physical: bool,
     ) -> Result<(), String> {
+        if !use_physical && down {
+            ax::ensure_background_key_target_safe(pid, window_id)?;
+        }
         ax::post_key_hold(pid, key, down, 0, use_physical)
     }
 
     pub fn post_key_press(
         pid: u32,
-        _window_id: u64,
+        window_id: u64,
         key: &str,
         presses: u32,
         interval_ms: u64,
@@ -315,6 +343,9 @@ mod plat {
     ) -> Result<(), String> {
         if !use_physical && pid == 0 {
             return Err("No target application window resolved (pid=0); specify 'app' so the physical keyboard is never hijacked.".into());
+        }
+        if !use_physical {
+            ax::ensure_background_key_target_safe(pid, window_id)?;
         }
         let code = ax::keycode_for_name(key)
             .ok_or_else(|| format!("Unsupported key name on macOS: {key}"))?;
@@ -338,7 +369,7 @@ mod plat {
 
     pub fn post_hotkey(
         pid: u32,
-        _window_id: u64,
+        window_id: u64,
         keys: &[String],
         use_physical: bool,
     ) -> Result<(), String> {
@@ -347,6 +378,9 @@ mod plat {
         }
         if !use_physical && pid == 0 {
             return Err("No target application window resolved (pid=0); specify 'app' so the physical keyboard is never hijacked.".into());
+        }
+        if !use_physical {
+            ax::ensure_background_key_target_safe(pid, window_id)?;
         }
         let mut flags = 0u64;
         let mut non_mods: Vec<u16> = Vec::new();
@@ -399,6 +433,7 @@ mod plat {
             if ax::ax_insert_text_in_window(pid, window_id, text, bounds) {
                 return Ok(());
             }
+            ax::ensure_background_key_target_safe(pid, window_id)?;
         }
         for ch in text.chars() {
             if ch == '\n' {
@@ -444,6 +479,19 @@ mod plat {
             &["command".to_string(), "v".to_string()],
             use_physical,
         )
+    }
+
+    pub fn act_at_point(
+        pid: u32,
+        window_id: u64,
+        gx: f64,
+        gy: f64,
+        action: &str,
+        value: Option<&str>,
+        bounds: Option<Bounds>,
+    ) -> Result<(String, Option<String>, bool), String> {
+        let out = ax::ax_act_in_window(pid, window_id, gx, gy, action, value, bounds)?;
+        Ok((out.delivered_via, out.readback_value, out.value_verified))
     }
 }
 
@@ -704,6 +752,19 @@ mod plat {
             &["ctrl".to_string(), "v".to_string()],
             use_physical,
         )
+    }
+
+    pub fn act_at_point(
+        _pid: u32,
+        window_id: u64,
+        gx: f64,
+        gy: f64,
+        action: &str,
+        value: Option<&str>,
+        _bounds: Option<Bounds>,
+    ) -> Result<(String, Option<String>, bool), String> {
+        let out = windows::uia::uia_act_in_window(window_id, gx, gy, action, value)?;
+        Ok((out.delivered_via, out.readback_value, out.value_verified))
     }
 }
 
@@ -1161,6 +1222,316 @@ impl DesktopController {
     ) -> Result<TextMatch, String> {
         let mut target = self.app(app_name, false, true)?;
         target.wait_text(query, timeout_sec, poll_sec, match_mode, fuzzy, use_ocr)
+    }
+
+    /// Validate an optional `capture_id` against the live target window (or screen size).
+    pub fn validate_optional_capture(
+        &self,
+        capture_id: Option<&str>,
+        expected_window: Option<&WindowInfo>,
+    ) -> Result<(), String> {
+        let Some(cid) = capture_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let screen = self.screen_size();
+        crate::snapshot::global_store()
+            .validate_capture(cid, expected_window, screen)
+            .map(|_| ())
+    }
+
+    /// Perform a stateful, drift-guarded semantic or coordinate action (`desktop_act`)
+    /// with optional post-action readback verification.
+    #[allow(clippy::too_many_arguments)]
+    pub fn act_element(
+        self: &Arc<Self>,
+        action: &str,
+        app_name: Option<&str>,
+        element_token: Option<&str>,
+        snapshot_id: Option<&str>,
+        element_id: Option<usize>,
+        capture_id: Option<&str>,
+        x: Option<f64>,
+        y: Option<f64>,
+        value: Option<&str>,
+        verify: bool,
+    ) -> Result<ActResult, String> {
+        self.check_failsafe()?;
+        let store = crate::snapshot::global_store();
+        let token_opt = element_token.map(str::trim).filter(|s| !s.is_empty());
+        let snap_opt = snapshot_id.map(str::trim).filter(|s| !s.is_empty());
+        let cap_opt = capture_id.map(str::trim).filter(|s| !s.is_empty());
+
+        let (target, gx, gy, used_token, used_snap, before_rev) =
+            if let Some(tok) = token_opt {
+                let (orig_snap, _) = store.resolve_element_token(tok, None, None)?;
+                let mut t = if let Some(name) = app_name.filter(|s| !s.trim().is_empty()) {
+                    self.app(name, false, true)?
+                } else {
+                    self.app(&orig_snap.window_id.to_string(), false, true)
+                        .or_else(|_| self.app(&orig_snap.owner, false, true))?
+                };
+                t.last_refresh_at = None;
+                let live_win = t.refresh()?;
+                let fresh_els = plat::scan_window_elements(
+                    live_win.pid,
+                    live_win.window_id,
+                    live_win.bounds,
+                    160,
+                    true,
+                );
+                let (validated_snap, el) =
+                    store.resolve_element_token(tok, Some(&live_win), Some(&fresh_els))?;
+                let rev = validated_snap.tree_revision;
+                (
+                    t,
+                    el.screen_center.x as f64,
+                    el.screen_center.y as f64,
+                    Some(tok.to_string()),
+                    Some(validated_snap.snapshot_id),
+                    Some(rev),
+                )
+            } else if let Some(eid) = element_id.filter(|&id| id > 0) {
+                let name = app_name
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("desktop_act with 'element_id' requires 'app'")?;
+                let mut t = self.app(name, false, true)?;
+                t.last_refresh_at = None;
+                let live_win = t.refresh()?;
+                if let Some(sid) = snap_opt {
+                    let snap = store.validate_and_resolve_snapshot(sid, &live_win)?;
+                    let el = snap
+                        .elements
+                        .iter()
+                        .find(|e| e.id == eid)
+                        .cloned()
+                        .ok_or_else(|| {
+                            crate::refusal::refusal_err(
+                                crate::refusal::RefusalCode::TargetNotFound,
+                                format!("Element id [{eid}] not found in snapshot \"{sid}\""),
+                                "Re-run desktop_inspect_ui to list valid element IDs/tokens",
+                            )
+                        })?;
+                    let gx = (live_win.bounds.x + el.center.x) as f64;
+                    let gy = (live_win.bounds.y + el.center.y) as f64;
+                    (
+                        t,
+                        gx,
+                        gy,
+                        if el.token.is_empty() { None } else { Some(el.token) },
+                        Some(snap.snapshot_id),
+                        Some(snap.tree_revision),
+                    )
+                } else {
+                    let els = t.elements(160, true);
+                    let rev = crate::snapshot::compute_tree_revision(&els);
+                    let el = els
+                        .into_iter()
+                        .find(|e| e.id == eid)
+                        .ok_or_else(|| {
+                            crate::refusal::refusal_err(
+                                crate::refusal::RefusalCode::TargetNotFound,
+                                format!("Element id [{eid}] not found in {}", t.owner),
+                                "Call desktop_inspect_ui first to inspect element IDs",
+                            )
+                        })?;
+                    let tok = if el.token.is_empty() { None } else { Some(el.token) };
+                    let sid = tok
+                        .as_deref()
+                        .and_then(crate::snapshot::parse_element_token)
+                        .map(|(s, _)| s);
+                    (
+                        t,
+                        el.screen_center.x as f64,
+                        el.screen_center.y as f64,
+                        tok,
+                        sid,
+                        Some(rev),
+                    )
+                }
+            } else if let (Some(px), Some(py)) = (x, y) {
+                let mut t = if let Some(name) = app_name.filter(|s| !s.trim().is_empty()) {
+                    self.app(name, false, true)?
+                } else if let Some(cid) = cap_opt {
+                    let rec = store.get_capture(cid).ok_or_else(|| {
+                        crate::refusal::refusal_err(
+                            crate::refusal::RefusalCode::CaptureStale,
+                            format!("Unknown or expired capture_id \"{cid}\""),
+                            "Take a fresh desktop_screenshot before acting",
+                        )
+                    })?;
+                    match rec.scope {
+                        crate::snapshot::CaptureScope::Window { window_id, owner, .. } => self
+                            .app(&window_id.to_string(), false, true)
+                            .or_else(|_| self.app(&owner, false, true))?,
+                        crate::snapshot::CaptureScope::Desktop { .. } => {
+                            let win = self.window_at_point(px, py).ok_or_else(|| {
+                                crate::refusal::refusal_err(
+                                    crate::refusal::RefusalCode::TargetNotFound,
+                                    format!("No window found at desktop ({px:.0},{py:.0})"),
+                                    "Pass 'app' explicitly for background window targeting",
+                                )
+                            })?;
+                            AppTarget::from_window(Arc::clone(self), win.owner.clone(), win)
+                        }
+                    }
+                } else {
+                    let win = self.window_at_point(px, py).ok_or_else(|| {
+                        crate::refusal::refusal_err(
+                            crate::refusal::RefusalCode::TargetNotFound,
+                            format!("No window found at ({px:.0},{py:.0})"),
+                            "Pass 'app' or 'element_token'",
+                        )
+                    })?;
+                    AppTarget::from_window(Arc::clone(self), win.owner.clone(), win)
+                };
+                t.last_refresh_at = None;
+                let live_win = t.refresh()?;
+                self.validate_optional_capture(cap_opt, Some(&live_win))?;
+                let (gx, gy) = if app_name.is_some()
+                    || cap_opt
+                        .and_then(|c| store.get_capture(c))
+                        .map(|r| matches!(r.scope, crate::snapshot::CaptureScope::Window { .. }))
+                        .unwrap_or(false)
+                {
+                    t.local_to_screen(px, py)
+                } else {
+                    (px, py)
+                };
+                let pre_rev = if verify && !plat::is_zero_ax_window(live_win.window_id) {
+                    let els = plat::scan_window_elements(
+                        live_win.pid,
+                        live_win.window_id,
+                        live_win.bounds,
+                        120,
+                        true,
+                    );
+                    Some(crate::snapshot::compute_tree_revision(&els))
+                } else {
+                    None
+                };
+                (t, gx, gy, None, snap_opt.map(str::to_string), pre_rev)
+            } else {
+                return Err(
+                    "desktop_act requires 'element_token', ('app' + 'element_id'), or ('x' + 'y')"
+                        .into(),
+                );
+            };
+
+        if let Some(cid) = cap_opt {
+            self.validate_optional_capture(Some(cid), Some(&target.info()))?;
+        }
+
+        if self.hud.is_enabled() {
+            let hud_lbl = format!("语义操作 {action}");
+            self.hud.click(
+                gx,
+                gy,
+                "left",
+                if action.eq_ignore_ascii_case("double_click") { 2 } else { 1 },
+                Some(&target.owner),
+                Some(&hud_lbl),
+                Some(target.bounds),
+                Some(target.window_id),
+                Some(target.pid),
+            );
+        }
+
+        let (delivered_via, readback_value, value_verified) = plat::act_at_point(
+            target.pid,
+            target.window_id,
+            gx,
+            gy,
+            action,
+            value,
+            Some(target.bounds),
+        )?;
+
+        target.save_cursor_in_window(gx, gy);
+        self.post_action_pause();
+
+        let (verified_change, new_snapshot_id) = if verify {
+            thread::sleep(Duration::from_millis(35));
+            let mut post_els = plat::scan_window_elements(
+                target.pid,
+                target.window_id,
+                target.bounds,
+                160,
+                true,
+            );
+            let live_info = target.info();
+            let (new_sid, _) = store.record_snapshot(&live_info, &mut post_els);
+            let post_rev = crate::snapshot::compute_tree_revision(&post_els);
+            let tree_changed = before_rev.map(|b| b != post_rev).unwrap_or(false);
+            (value_verified || tree_changed, Some(new_sid))
+        } else {
+            (value_verified, None)
+        };
+
+        Ok(ActResult {
+            ok: true,
+            action: action.to_string(),
+            app: target.owner,
+            window_id: target.window_id,
+            delivered_via,
+            element_token: used_token,
+            snapshot_id: used_snap,
+            capture_id: cap_opt.map(str::to_string),
+            readback_value,
+            value_verified,
+            verified_change,
+            new_snapshot_id,
+        })
+    }
+
+    /// Execute a loopback CDP browser action bound to an optional native window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn browser_action(
+        &self,
+        action: &str,
+        app_name: Option<&str>,
+        port: Option<u16>,
+        ws_url: Option<&str>,
+        grant_existing_profile: bool,
+        url_contains: Option<&str>,
+        title_contains: Option<&str>,
+        url: Option<&str>,
+        selector: Option<&str>,
+        text: Option<&str>,
+        value: Option<&str>,
+        expression: Option<&str>,
+        allow_eval: bool,
+        max_elements: usize,
+    ) -> Result<serde_json::Value, String> {
+        let win_opt = app_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|q| self.resolve_app_window(q));
+        let same_pid_count = if let Some(ref w) = win_opt {
+            self.list_windows(true)
+                .into_iter()
+                .filter(|x| x.pid == w.pid && x.bounds.width >= 40 && x.bounds.height >= 30)
+                .count()
+        } else {
+            0
+        };
+        let req = crate::cdp::BrowserActionRequest {
+            action,
+            window: win_opt.as_ref(),
+            same_pid_window_count: same_pid_count,
+            port,
+            ws_url,
+            grant_existing_profile,
+            url_contains,
+            title_contains,
+            url,
+            selector,
+            text,
+            value,
+            expression,
+            allow_eval,
+            max_elements: if max_elements == 0 { 80 } else { max_elements },
+        };
+        crate::cdp::execute_browser_action(&req)
     }
 
     // Whole-screen actions (resolve window under (x,y); never hijack physical mouse by default)
@@ -1924,13 +2295,15 @@ impl AppTarget {
     pub fn elements(&mut self, max_elements: usize, include_static_text: bool) -> Vec<UiElement> {
         self.last_refresh_at = None;
         let _ = self.refresh();
-        let elems = plat::scan_window_elements(
+        let mut elems = plat::scan_window_elements(
             self.pid,
             self.window_id,
             self.bounds,
             max_elements,
             include_static_text,
         );
+        let win = self.info();
+        let _ = crate::snapshot::global_store().record_snapshot(&win, &mut elems);
         self.last_elements = elems.clone();
         elems
     }
@@ -1943,13 +2316,15 @@ impl AppTarget {
     ) -> Result<InspectResult, String> {
         self.last_refresh_at = None;
         let win = self.refresh()?;
-        let elems = plat::scan_window_elements(
+        let mut elems = plat::scan_window_elements(
             self.pid,
             self.window_id,
             self.bounds,
             max_elements,
             include_static_text,
         );
+        let (snapshot_id, tree_revision) =
+            crate::snapshot::global_store().record_snapshot(&win, &mut elems);
         self.last_elements = elems.clone();
         let mut summary = String::new();
         let front_modals = self.desktop.same_pid_front_modals(&win);
@@ -1980,7 +2355,7 @@ impl AppTarget {
             }
         }
         summary.push_str(&format!(
-            "Window: {} (wid={}, pid={}, {}x{} @ {},{})\n{}",
+            "Window: {} (wid={}, pid={}, {}x{} @ {},{}) [snapshot_id={} rev={}]\n{}",
             win.owner,
             win.window_id,
             win.pid,
@@ -1988,6 +2363,8 @@ impl AppTarget {
             win.bounds.height,
             win.bounds.x,
             win.bounds.y,
+            snapshot_id,
+            tree_revision,
             format_elements_table(&elems, max_elements)
         ));
         let mut ocr_lines = Vec::new();
@@ -2007,6 +2384,8 @@ impl AppTarget {
         }
         Ok(InspectResult {
             window: win,
+            snapshot_id,
+            tree_revision,
             element_count: elems.len(),
             elements: elems,
             summary,
@@ -2107,6 +2486,10 @@ impl AppTarget {
                             source: "ax".into(),
                             role: el.role.clone(),
                             element_id: el.id,
+                            element_token: el.token.clone(),
+                            snapshot_id: crate::snapshot::parse_element_token(&el.token)
+                                .map(|(s, _)| s)
+                                .unwrap_or_default(),
                             score: (score * 1000.0).round() / 1000.0,
                             bounds: el.bounds,
                             center: el.center,
@@ -2146,7 +2529,9 @@ impl AppTarget {
 
         // Stage 1: Zero-screenshot AX / UIA tree (skipped for known 0-AX canvas windows)
         if !plat::is_zero_ax_window(self.window_id) {
-            let elems = plat::scan_window_elements(self.pid, self.window_id, self.bounds, 160, true);
+            let mut elems = plat::scan_window_elements(self.pid, self.window_id, self.bounds, 160, true);
+            let win = self.info();
+            let _ = crate::snapshot::global_store().record_snapshot(&win, &mut elems);
             self.last_elements = elems.clone();
             let ax_hits = self.search_elements_for_text(&elems, query, match_mode, fuzzy);
             if !ax_hits.is_empty() {

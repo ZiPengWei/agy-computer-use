@@ -27,6 +27,7 @@ fn has_flag(args: &[String], flag: &str) -> bool {
 }
 
 pub fn run_cli(args: &[String]) -> Result<(), String> {
+    crate::policy::init_global_policy()?;
     updater::cleanup_old_binaries();
     if args.is_empty() || has_flag(args, "-h") || has_flag(args, "--help") {
         println!(
@@ -36,7 +37,9 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
              open-app --app <NAME> [--bg]\n  \
              menu --app <NAME> [--click \"文件>新建草稿\"] [--activate]\n  \
              file-dialog --app <NAME> [--dir <DIR>] [--ext mp4,mov] [--file <PATH>] [--no-confirm]\n  \
-             inspect --app <NAME> [--max N] [--static] [--ocr]\n  \
+             inspect --app <NAME> [--max N] [--static] [--ocr] [--json]\n  \
+             act --action <click|set_value|focus|toggle|select> [--app <NAME>] [--token <EL_TOK>] [--id N] [--value <TXT>] [--no-verify]\n  \
+             browser --action <targets|inspect|navigate|click|set_value|eval> [--app <NAME>] [--port N] [--grant-existing-profile] [--url <U>] [--selector <CSS>] [--text <T>] [--value <V>]\n  \
              find-text --app <NAME> --query <Q> [--exact] [--no-fuzzy] [--no-ocr]\n  \
              click-text --app <NAME> --query <Q> [--button left|right] [--clicks N] [--occurrence I] [--no-hud]\n  \
              screenshot [--app <NAME>] [--window-id ID] [--out <PATH>] [--som] [--grid] [--grid-step N]\n  \
@@ -134,6 +137,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         }
         "inspect" => {
             let app = arg_val(rest, "--app").ok_or("inspect requires --app <NAME>")?;
+            crate::policy::check_tool_call("desktop_inspect_ui", &json!({ "app": app }))?;
             let max_el = arg_val(rest, "--max")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(80);
@@ -146,6 +150,70 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             } else {
                 println!("{}", res.summary);
             }
+            Ok(())
+        }
+        "act" => {
+            let action = arg_val(rest, "--action").unwrap_or("click");
+            let app = arg_val(rest, "--app");
+            let token = arg_val(rest, "--token");
+            let snap_id = arg_val(rest, "--snapshot-id");
+            let cap_id = arg_val(rest, "--capture-id");
+            let el_id = arg_val(rest, "--id").and_then(|s| s.parse::<usize>().ok());
+            let x = arg_val(rest, "--x").and_then(|s| s.parse::<f64>().ok());
+            let y = arg_val(rest, "--y").and_then(|s| s.parse::<f64>().ok());
+            let value = arg_val(rest, "--value");
+            let verify = !has_flag(rest, "--no-verify");
+            let show_hud = !has_flag(rest, "--no-hud");
+            crate::policy::check_tool_call(
+                "desktop_act",
+                &json!({ "action": action, "app": app, "value": value, "x": x, "y": y }),
+            )?;
+            let ctrl = DesktopController::new(show_hud);
+            let res = ctrl.act_element(
+                action, app, token, snap_id, el_id, cap_id, x, y, value, verify,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+            Ok(())
+        }
+        "browser" => {
+            let action = arg_val(rest, "--action").unwrap_or("targets");
+            let app = arg_val(rest, "--app");
+            let port = arg_val(rest, "--port").and_then(|s| s.parse::<u16>().ok());
+            let ws_url = arg_val(rest, "--ws-url");
+            let grant_existing = has_flag(rest, "--grant-existing-profile");
+            let url_contains = arg_val(rest, "--url-contains");
+            let title_contains = arg_val(rest, "--title-contains");
+            let url = arg_val(rest, "--url");
+            let selector = arg_val(rest, "--selector");
+            let text = arg_val(rest, "--text");
+            let value = arg_val(rest, "--value");
+            let expression = arg_val(rest, "--expression");
+            let allow_eval = has_flag(rest, "--allow-eval");
+            let max_el = arg_val(rest, "--max")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(80);
+            crate::policy::check_tool_call(
+                "desktop_browser",
+                &json!({ "action": action, "app": app, "url": url }),
+            )?;
+            let ctrl = DesktopController::new(false);
+            let res = ctrl.browser_action(
+                action,
+                app,
+                port,
+                ws_url,
+                grant_existing,
+                url_contains,
+                title_contains,
+                url,
+                selector,
+                text,
+                value,
+                expression,
+                allow_eval,
+                max_el,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
             Ok(())
         }
         "find-text" => {

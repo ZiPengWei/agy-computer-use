@@ -1,6 +1,7 @@
 pub mod ax;
 pub mod hud;
 pub mod ocr;
+pub mod skylight;
 
 use std::fs;
 use std::path::{Path, PathBuf};

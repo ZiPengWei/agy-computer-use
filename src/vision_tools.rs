@@ -88,10 +88,19 @@ pub fn format_elements_table(elements: &[UiElement], limit: usize) -> String {
             let short_val: String = val.chars().take(40).collect();
             parts.push(format!("val=\"{short_val}\""));
         }
+        if let Some(sel) = el.selected {
+            parts.push(format!("selected={sel}"));
+        }
+        if let Some(false) = el.enabled {
+            parts.push("enabled=false".to_string());
+        }
         parts.push(format!(
             "@({},{}) [{}x{}]",
             el.center.x, el.center.y, el.bounds.width, el.bounds.height
         ));
+        if !el.token.is_empty() {
+            parts.push(format!("(token={})", el.token));
+        }
         lines.push(parts.join(" "));
     }
     if elements.len() > limit {

@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use objc::runtime::{Object, BOOL};
 use objc::{class, msg_send, sel, sel_impl, Encode, Encoding};
 
+use crate::macos::skylight;
+use crate::refusal::{refusal_err, RefusalCode};
 use crate::types::{
     expand_app_aliases, menu_segment_matches, Bounds, FileDialogResult, MenuItemInfo, Point,
     UiElement, WindowInfo,
@@ -236,6 +238,16 @@ extern "C" {
     ) -> i32;
     pub fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> i32;
     pub fn AXUIElementCopyActionNames(element: AXUIElementRef, names: *mut CFArrayRef) -> i32;
+    pub fn AXUIElementCopyElementAtPosition(
+        application: AXUIElementRef,
+        x: f32,
+        y: f32,
+        element: *mut AXUIElementRef,
+    ) -> i32;
+    pub fn AXUIElementSetMessagingTimeout(
+        element: AXUIElementRef,
+        timeout_in_seconds: f32,
+    ) -> i32;
     pub fn AXValueGetValue(value: CFTypeRef, the_type: i32, value_ptr: *mut c_void) -> bool;
     pub fn _AXUIElementGetWindow(element: AXUIElementRef, window_id: *mut u32) -> i32;
 }
@@ -719,11 +731,16 @@ unsafe fn find_ax_window(
         if el.is_null() {
             continue;
         }
+        let mut wid: u32 = 0;
+        let has_wid = _AXUIElementGetWindow(el, &mut wid) == 0 && wid > 0;
         if window_id > 0 {
-            let mut wid: u32 = 0;
-            if _AXUIElementGetWindow(el, &mut wid) == 0 && (wid as u64) == window_id {
-                matched = CFRetain(el);
-                break;
+            if has_wid {
+                if (wid as u64) == window_id {
+                    matched = CFRetain(el);
+                    break;
+                }
+                // Explicit different CGWindowID: never fall back to a sibling window.
+                continue;
             }
         }
         if let Some(b) = bounds {
@@ -743,7 +760,7 @@ unsafe fn find_ax_window(
     if matched.is_null() {
         if !fallback.is_null() && fallback_dist < 40.0 {
             matched = CFRetain(fallback);
-        } else if count > 0 {
+        } else if window_id == 0 && count == 1 {
             let first = CFArrayGetValueAtIndex(wins_ref, 0);
             if !first.is_null() {
                 matched = CFRetain(first);
@@ -896,8 +913,13 @@ pub fn ax_scan_window_elements(
         if ax_app.is_null() {
             return Vec::new();
         }
+        let _ = AXUIElementSetMessagingTimeout(ax_app, 1.5);
+        ensure_process_ax_enabled(pid, ax_app);
         let (overlays, ax_win) =
             collect_ax_windows_with_overlays(ax_app, pid, window_id, Some(bounds));
+        if !ax_win.is_null() {
+            flush_pending_web_updates(pid, ax_app, ax_win);
+        }
         if !overlays.is_empty() || !ax_win.is_null() {
             struct WalkCtx<'a> {
                 bounds: Bounds,
@@ -912,10 +934,11 @@ pub fn ax_scan_window_elements(
             unsafe fn walk(
                 elem: AXUIElementRef,
                 depth: usize,
+                logical_depth: usize,
                 in_overlay: bool,
                 ctx: &mut WalkCtx<'_>,
             ) {
-                if *ctx.visited >= 2500 || depth > 18 || elem.is_null() {
+                if *ctx.visited >= 2500 || depth > 36 || logical_depth > 18 || elem.is_null() {
                     return;
                 }
                 *ctx.visited += 1;
@@ -950,6 +973,7 @@ pub fn ax_scan_window_elements(
                     }
                 }
 
+                let mut is_named_or_emitted = false;
                 if depth > 0 {
                     if let Some((rx, ry, rw, rh)) = rect {
                         let is_file_item = matches!(raw_role.as_str(), "AXGroup" | "AXImage")
@@ -997,6 +1021,7 @@ pub fn ax_scan_window_elements(
                                     || !val.is_empty()
                                     || (is_inter && rw <= 120.0 && rh <= 80.0)
                                 {
+                                    is_named_or_emitted = true;
                                     let gx = rx.round() as i32;
                                     let gy = ry.round() as i32;
                                     let gw = rw.round() as i32;
@@ -1015,6 +1040,8 @@ pub fn ax_scan_window_elements(
                                         if is_inter {
                                             *ctx.interactive_count += 1;
                                         }
+                                        let enabled = ax_attr_bool(elem, "AXEnabled");
+                                        let selected = ax_attr_bool(elem, "AXSelected");
                                         ctx.collected.push((
                                             is_overlay_node,
                                             UiElement {
@@ -1043,6 +1070,10 @@ pub fn ax_scan_window_elements(
                                                     x: gx + gw / 2,
                                                     y: gy + gh / 2,
                                                 },
+                                                token: String::new(),
+                                                enabled,
+                                                selected,
+                                                actions: Vec::new(),
                                             },
                                         ));
                                     }
@@ -1051,6 +1082,18 @@ pub fn ax_scan_window_elements(
                         }
                     }
                 }
+
+                // Anonymous layout wrappers in Chromium/Electron DOM trees do not spend logical depth.
+                let is_anon_wrapper = !is_named_or_emitted
+                    && matches!(
+                        raw_role.as_str(),
+                        "AXGroup" | "AXScrollArea" | "AXSplitGroup" | "AXLayoutArea" | "AXGenericElement"
+                    );
+                let next_logical = if is_anon_wrapper {
+                    logical_depth
+                } else {
+                    logical_depth + 1
+                };
 
                 let children_ref = ax_copy_attr(elem, "AXChildren");
                 if !children_ref.is_null() {
@@ -1077,7 +1120,7 @@ pub fn ax_scan_window_elements(
                         if *ctx.visited >= 2500 {
                             break;
                         }
-                        walk(ch, depth + 1, is_overlay_node, ctx);
+                        walk(ch, depth + 1, next_logical, is_overlay_node, ctx);
                     }
                     CFRelease(children_ref);
                 }
@@ -1093,10 +1136,10 @@ pub fn ax_scan_window_elements(
                 visited: &mut visited,
             };
             for &ov in &overlays {
-                walk(ov, 0, true, &mut ctx);
+                walk(ov, 0, 0, true, &mut ctx);
             }
             if !ax_win.is_null() {
-                walk(ax_win, 0, false, &mut ctx);
+                walk(ax_win, 0, 0, false, &mut ctx);
             }
             for ov in overlays {
                 CFRelease(ov);
@@ -1148,6 +1191,8 @@ pub fn ax_click_in_window(
         if ax_app.is_null() {
             return false;
         }
+        let _ = AXUIElementSetMessagingTimeout(ax_app, 1.5);
+        ensure_process_ax_enabled(pid, ax_app);
         let (overlays, ax_win) =
             collect_ax_windows_with_overlays(ax_app, pid, window_id, bounds);
         if overlays.is_empty() && ax_win.is_null() {
@@ -1338,6 +1383,9 @@ pub fn ax_click_in_window(
             CFRelease(ov);
         }
         if !ax_win.is_null() {
+            if ok {
+                flush_pending_web_updates(pid, ax_app, ax_win);
+            }
             CFRelease(ax_win);
         }
         CFRelease(ax_app);
@@ -1359,10 +1407,18 @@ pub fn ax_insert_text_in_window(
         if ax_app.is_null() {
             return false;
         }
+        let _ = AXUIElementSetMessagingTimeout(ax_app, 1.5);
+        ensure_process_ax_enabled(pid, ax_app);
         let mut target_el: AXUIElementRef = ptr::null();
         let focused = ax_copy_attr(ax_app, "AXFocusedUIElement");
         if !focused.is_null() {
-            if is_editable_role(&ax_attr_str(focused, "AXRole")) {
+            // Guard: only trust AXFocusedUIElement if it belongs to the exact requested window_id.
+            let same_window = if window_id == 0 {
+                true
+            } else {
+                ax_element_window_id(focused).map(|w| w as u64 == window_id).unwrap_or(false)
+            };
+            if same_window && is_editable_role(&ax_attr_str(focused, "AXRole")) {
                 target_el = focused;
             } else {
                 CFRelease(focused);
@@ -1373,7 +1429,7 @@ pub fn ax_insert_text_in_window(
             let ax_win = find_ax_window(ax_app, window_id, bounds);
             if !ax_win.is_null() {
                 unsafe fn find_edit(el: AXUIElementRef, depth: usize, visited: &mut usize) -> AXUIElementRef {
-                    if *visited >= 300 || depth > 10 || el.is_null() {
+                    if *visited >= 300 || depth > 14 || el.is_null() {
                         return ptr::null();
                     }
                     *visited += 1;
@@ -1403,13 +1459,14 @@ pub fn ax_insert_text_in_window(
 
         let mut ok = false;
         if !target_el.is_null() {
+            let role = ax_attr_str(target_el, "AXRole");
+            let before_val = ax_attr_str(target_el, "AXValue");
             let cf_txt = cfstr(text);
             if !cf_txt.is_null() {
                 if ax_set_attr(target_el, "AXSelectedText", cf_txt) == 0 {
                     ok = true;
                 } else {
-                    let existing = ax_attr_str(target_el, "AXValue");
-                    let combined = format!("{existing}{text}");
+                    let combined = format!("{before_val}{text}");
                     let cf_comb = cfstr(&combined);
                     if !cf_comb.is_null() {
                         if ax_set_attr(target_el, "AXValue", cf_comb) == 0 {
@@ -1419,6 +1476,13 @@ pub fn ax_insert_text_in_window(
                     }
                 }
                 CFRelease(cf_txt);
+            }
+            // Post-write readback confirmation (never trust bare AXWebArea echo without value change).
+            if ok && role != "AXWebArea" && !text.is_empty() {
+                let after_val = ax_attr_str(target_el, "AXValue");
+                if after_val == before_val && !after_val.contains(text) {
+                    ok = false;
+                }
             }
             CFRelease(target_el);
         }
@@ -1512,7 +1576,7 @@ unsafe fn ensure_background_key_window(
     if !ns_ev.is_null() {
         let cg_ev: CGEventRef = msg_send![ns_ev, CGEvent];
         if !cg_ev.is_null() {
-            CGEventPostToPid(pid as i32, cg_ev);
+            skylight::post_event_to_pid(pid, cg_ev, false);
         }
     }
 
@@ -1540,7 +1604,7 @@ unsafe fn ensure_background_key_window(
                         eff_wid as i64,
                     );
                     CGEventSetWindowLocation(ev, CGPoint { x: wx, y: wy });
-                    CGEventPostToPid(pid as i32, ev);
+                    skylight::post_event_to_pid(pid, ev, false);
                     CFRelease(ev as CFTypeRef);
                 }
                 if etype == K_CG_EVENT_LEFT_MOUSE_DOWN {
@@ -1570,7 +1634,7 @@ unsafe fn ensure_background_key_window(
                             y: tgy - (b.y as f64),
                         },
                     );
-                    CGEventPostToPid(pid as i32, mv);
+                    skylight::post_event_to_pid(pid, mv, false);
                     CFRelease(mv as CFTypeRef);
                 }
                 if let Ok(mut g) = LAST_MOUSE_BY_WIN.get_or_init(|| Mutex::new(HashMap::new())).lock() {
@@ -1746,7 +1810,7 @@ pub fn post_mouse_to_pid(
                 );
             }
         }
-        CGEventPostToPid(pid as i32, ev);
+        skylight::post_event_to_pid(pid, ev, false);
         CFRelease(ev as CFTypeRef);
     }
 }
@@ -1836,7 +1900,7 @@ pub fn post_scroll_to_pid(
                     );
                 }
             }
-            CGEventPostToPid(pid as i32, ev);
+            skylight::post_event_to_pid(pid, ev, false);
             CFRelease(ev as CFTypeRef);
         }
     }
@@ -1902,7 +1966,7 @@ pub fn post_key_to_pid(pid: u32, keycode: u16, key_down: bool, flags: u64, unico
             let slice = ch.encode_utf16(&mut buf);
             CGEventKeyboardSetUnicodeString(ev, slice.len(), slice.as_ptr());
         }
-        CGEventPostToPid(pid as i32, ev);
+        skylight::post_event_to_pid(pid, ev, true);
         CFRelease(ev as CFTypeRef);
     }
 }
@@ -2871,4 +2935,854 @@ pub fn modifier_flag_for_name(key: &str) -> Option<u64> {
 #[allow(dead_code)]
 pub unsafe fn objc_bool_to_rust(b: BOOL) -> bool {
     b != objc::runtime::NO
+}
+
+// ---------------------------------------------------------------------------
+// Process-lifetime Chromium / Electron / CEF AX enablement + web area flush
+// ---------------------------------------------------------------------------
+
+const K_AX_ERROR_ATTRIBUTE_UNSUPPORTED: i32 = -25205;
+const AX_ENABLE_MAX_ATTEMPTS: u32 = 3;
+const AX_ENABLE_REFUSED_BACKOFF_SECS: u64 = 3;
+const AX_ENABLE_TIMEOUT_BACKOFF_SECS: u64 = 20;
+
+type ProcessStartStamp = (u64, u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AxEnableState {
+    Complete,
+    NotNeeded,
+    TimedOut { attempts: u32, at: Instant },
+    Refused { prior_timeouts: u32, at: Instant },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CachedAxEnablement {
+    stamp: ProcessStartStamp,
+    state: AxEnableState,
+}
+
+static AX_ENABLEMENT_CACHE: OnceLock<Mutex<HashMap<u32, CachedAxEnablement>>> = OnceLock::new();
+
+fn ax_enablement_cache() -> &'static Mutex<HashMap<u32, CachedAxEnablement>> {
+    AX_ENABLEMENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn process_start_stamp(pid: u32) -> Option<ProcessStartStamp> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let filled = libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            &mut info as *mut _ as *mut c_void,
+            size,
+        );
+        if filled != size {
+            return None;
+        }
+        Some((info.pbi_start_tvsec, info.pbi_start_tvusec))
+    }
+}
+
+fn should_attempt_ax_enable(
+    cached: Option<&CachedAxEnablement>,
+    observed: Option<ProcessStartStamp>,
+    now: Instant,
+) -> Option<u32> {
+    let (Some(c), Some(obs)) = (cached, observed) else {
+        return Some(0);
+    };
+    if c.stamp != obs {
+        return Some(0);
+    }
+    match c.state {
+        AxEnableState::Complete | AxEnableState::NotNeeded => None,
+        AxEnableState::TimedOut { attempts, at } => {
+            if attempts < AX_ENABLE_MAX_ATTEMPTS
+                && now.saturating_duration_since(at) >= Duration::from_secs(AX_ENABLE_TIMEOUT_BACKOFF_SECS)
+            {
+                Some(attempts)
+            } else {
+                None
+            }
+        }
+        AxEnableState::Refused { prior_timeouts, at } => {
+            if prior_timeouts < AX_ENABLE_MAX_ATTEMPTS
+                && now.saturating_duration_since(at) >= Duration::from_secs(AX_ENABLE_REFUSED_BACKOFF_SECS)
+            {
+                Some(prior_timeouts)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn is_chromium_or_cef_family(pid: u32) -> bool {
+    let _pool = AutoReleasePool::new();
+    unsafe {
+        let app: *mut Object = msg_send![
+            class!(NSRunningApplication),
+            runningApplicationWithProcessIdentifier: pid as i32
+        ];
+        if app.is_null() {
+            return false;
+        }
+        let name = nsstring_to_string(msg_send![app, localizedName]).to_lowercase();
+        let bid = nsstring_to_string(msg_send![app, bundleIdentifier]).to_lowercase();
+        const KNOWN: &[&str] = &[
+            "chrome",
+            "chromium",
+            "edge",
+            "arc",
+            "brave",
+            "opera",
+            "vivaldi",
+            "vscode",
+            "com.microsoft.vscode",
+            "electron",
+            "cursor",
+            "antigravity",
+            "windsurf",
+            "slack",
+            "discord",
+            "notion",
+            "obsidian",
+            "figma",
+            "feishu",
+            "lark",
+            "dingtalk",
+            "wework",
+            "videofusion",
+            "capcut",
+            "spotify",
+        ];
+        if KNOWN.iter().any(|k| name.contains(k) || bid.contains(k)) {
+            return true;
+        }
+        let bundle_url: *mut Object = msg_send![app, bundleURL];
+        if !bundle_url.is_null() {
+            let path_obj: *mut Object = msg_send![bundle_url, path];
+            let path = nsstring_to_string(path_obj);
+            if !path.is_empty() {
+                let fw = std::path::Path::new(&path).join("Contents").join("Frameworks");
+                if fw.join("Electron Framework.framework").exists()
+                    || fw.join("Chromium Embedded Framework.framework").exists()
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+unsafe fn ax_element_window_id(elem: AXUIElementRef) -> Option<u32> {
+    if elem.is_null() {
+        return None;
+    }
+    let mut wid: u32 = 0;
+    if _AXUIElementGetWindow(elem, &mut wid) == 0 && wid > 0 {
+        return Some(wid);
+    }
+    let win = ax_copy_attr(elem, "AXWindow");
+    if win.is_null() {
+        return None;
+    }
+    let mut w2: u32 = 0;
+    let res = if _AXUIElementGetWindow(win, &mut w2) == 0 && w2 > 0 {
+        Some(w2)
+    } else {
+        None
+    };
+    CFRelease(win);
+    res
+}
+
+unsafe fn count_descendants_sample(elem: AXUIElementRef, depth: u32, cap: &mut u32) -> u32 {
+    if depth == 0 || *cap == 0 || elem.is_null() {
+        return 0;
+    }
+    let ch_ref = ax_copy_attr(elem, "AXChildren");
+    if ch_ref.is_null() {
+        return 0;
+    }
+    let cnt = CFArrayGetCount(ch_ref);
+    let mut total = 0u32;
+    for i in 0..cnt {
+        if *cap == 0 {
+            break;
+        }
+        let ch = CFArrayGetValueAtIndex(ch_ref, i);
+        if !ch.is_null() {
+            *cap -= 1;
+            total += 1;
+            total += count_descendants_sample(ch, depth - 1, cap);
+        }
+    }
+    CFRelease(ch_ref);
+    total
+}
+
+unsafe fn find_web_area_in(elem: AXUIElementRef, depth: u32, visits: &mut u32) -> AXUIElementRef {
+    if depth == 0 || *visits == 0 || elem.is_null() {
+        return ptr::null();
+    }
+    let ch_ref = ax_copy_attr(elem, "AXChildren");
+    if ch_ref.is_null() {
+        return ptr::null();
+    }
+    let cnt = CFArrayGetCount(ch_ref);
+    let mut found: AXUIElementRef = ptr::null();
+    for i in 0..cnt {
+        if *visits == 0 || !found.is_null() {
+            break;
+        }
+        let ch = CFArrayGetValueAtIndex(ch_ref, i);
+        if ch.is_null() {
+            continue;
+        }
+        *visits -= 1;
+        let role = ax_attr_str(ch, "AXRole");
+        if role == "AXMenuBar" {
+            continue;
+        }
+        if role == "AXWebArea" {
+            found = CFRetain(ch);
+            break;
+        }
+        found = find_web_area_in(ch, depth - 1, visits);
+    }
+    CFRelease(ch_ref);
+    found
+}
+
+unsafe fn probe_web_area_nodes(ax_app: AXUIElementRef) -> u32 {
+    let mut visits = 300u32;
+    let web = find_web_area_in(ax_app, 10, &mut visits);
+    if web.is_null() {
+        return 0;
+    }
+    let mut cap = 96u32;
+    let n = count_descendants_sample(web, 4, &mut cap);
+    CFRelease(web);
+    n
+}
+
+fn is_pid_opted_in_chromium(pid: u32) -> bool {
+    let Some(obs) = process_start_stamp(pid) else {
+        return false;
+    };
+    ax_enablement_cache()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&pid).copied())
+        .map(|c| {
+            c.stamp == obs
+                && !matches!(
+                    c.state,
+                    AxEnableState::NotNeeded | AxEnableState::Refused { .. }
+                )
+        })
+        .unwrap_or(false)
+}
+
+/// Enable Chromium/Electron/CEF accessibility trees on demand (`AXManualAccessibility`
+/// with fallback to `AXEnhancedUserInterface`) keyed by `(pid, kernel_start_stamp)`.
+unsafe fn ensure_process_ax_enabled(pid: u32, ax_app: AXUIElementRef) {
+    let stamp = process_start_stamp(pid);
+    let cached = ax_enablement_cache()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&pid).copied());
+    let now = Instant::now();
+    let Some(prior_timeouts) = should_attempt_ax_enable(cached.as_ref(), stamp, now) else {
+        return;
+    };
+
+    let rc_manual = ax_set_attr(ax_app, "AXManualAccessibility", kCFBooleanTrue);
+    let (accepted, deferred, refused, not_needed) = if rc_manual == 0 {
+        (true, false, false, false)
+    } else if rc_manual != K_AX_ERROR_ATTRIBUTE_UNSUPPORTED {
+        // Transient error: do not cache NotNeeded.
+        return;
+    } else if !is_chromium_or_cef_family(pid) {
+        (false, false, false, true)
+    } else if ax_set_attr(ax_app, "AXEnhancedUserInterface", kCFBooleanTrue) == 0 {
+        (true, false, false, false)
+    } else if ax_attr_bool(ax_app, "AXEnhancedUserInterface") == Some(true) {
+        (true, true, false, false)
+    } else {
+        (false, false, true, false)
+    };
+
+    let next_state = if not_needed {
+        AxEnableState::NotNeeded
+    } else if refused {
+        AxEnableState::Refused {
+            prior_timeouts,
+            at: now,
+        }
+    } else if accepted {
+        // Bounded poll (up to 800ms) for AXWebArea descendants to materialize, then settle briefly.
+        let mut materialized = false;
+        for step in 0..16 {
+            let n = probe_web_area_nodes(ax_app);
+            if n > 0 {
+                if !deferred {
+                    let _ = ax_set_attr(ax_app, "AXManualAccessibility", kCFBooleanTrue);
+                }
+                let mut prev = n;
+                for _ in 0..4 {
+                    thread::sleep(Duration::from_millis(50));
+                    let cur = probe_web_area_nodes(ax_app);
+                    if cur > 0 && cur == prev {
+                        break;
+                    }
+                    prev = cur;
+                }
+                materialized = true;
+                break;
+            }
+            if step == 8 && !deferred {
+                let _ = ax_set_attr(ax_app, "AXManualAccessibility", kCFBooleanTrue);
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        if materialized {
+            // Evict stale zero-AX cache entries for this pid's windows now that AX is active.
+            let pid_wids: HashSet<u64> = pid_windows_snapshot(pid)
+                .into_iter()
+                .map(|(w, _)| w)
+                .collect();
+            if let Ok(mut zmap) = zero_ax_cache().lock() {
+                zmap.retain(|w, _| !pid_wids.contains(w));
+            }
+            AxEnableState::Complete
+        } else {
+            AxEnableState::TimedOut {
+                attempts: prior_timeouts + 1,
+                at: now,
+            }
+        }
+    } else {
+        return;
+    };
+
+    if let Some(st) = stamp {
+        if let Ok(mut g) = ax_enablement_cache().lock() {
+            g.insert(
+                pid,
+                CachedAxEnablement {
+                    stamp: st,
+                    state: next_state,
+                },
+            );
+        }
+    }
+}
+
+/// Force a covered/background Chromium/Electron window to flush pending renderer
+/// accessibility mutations by issuing a zero-side-effect hit-test inside its `AXWebArea`.
+unsafe fn flush_pending_web_updates(pid: u32, ax_app: AXUIElementRef, ax_win: AXUIElementRef) {
+    if !is_pid_opted_in_chromium(pid) || ax_win.is_null() {
+        return;
+    }
+    let mut visits = 240u32;
+    let web = find_web_area_in(ax_win, 10, &mut visits);
+    if web.is_null() {
+        return;
+    }
+    let web_rect = ax_attr_rect(web);
+    CFRelease(web);
+    let Some((wx, wy, ww, wh)) = web_rect else {
+        return;
+    };
+    let (hx, hy) = if let Some((rx, ry, rw, rh)) = ax_attr_rect(ax_win) {
+        let left = wx.max(rx);
+        let top = wy.max(ry);
+        let right = (wx + ww).min(rx + rw);
+        let bottom = (wy + wh).min(ry + rh);
+        if right - left >= 2.0 && bottom - top >= 2.0 {
+            ((left + right) * 0.5, (top + bottom) * 0.5)
+        } else {
+            (wx + ww * 0.5, wy + wh * 0.5)
+        }
+    } else {
+        (wx + ww * 0.5, wy + wh * 0.5)
+    };
+    let mut hit: AXUIElementRef = ptr::null();
+    if AXUIElementCopyElementAtPosition(ax_app, hx as f32, hy as f32, &mut hit) == 0
+        && !hit.is_null()
+    {
+        CFRelease(hit);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-window same-PID background keyboard safety guard
+// ---------------------------------------------------------------------------
+
+unsafe fn focused_window_id_of_pid(ax_app: AXUIElementRef) -> Option<u32> {
+    let fw = ax_copy_attr(ax_app, "AXFocusedWindow");
+    if fw.is_null() {
+        return None;
+    }
+    let mut wid: u32 = 0;
+    let res = if _AXUIElementGetWindow(fw, &mut wid) == 0 && wid > 0 {
+        Some(wid)
+    } else {
+        None
+    };
+    CFRelease(fw);
+    res
+}
+
+fn evaluate_multi_window_key_safety(
+    target_wid: u64,
+    pid_window_ids: &[u64],
+    focused_wid: Option<u32>,
+) -> Result<(), Option<u32>> {
+    // Single-window process (or unspecified window_id): unambiguous PID delivery.
+    if target_wid == 0 || pid_window_ids.len() <= 1 {
+        return Ok(());
+    }
+    if focused_wid.map(|w| w as u64 == target_wid).unwrap_or(false) {
+        return Ok(());
+    }
+    Err(focused_wid)
+}
+
+/// Prove that raw process-scoped keyboard events posted to `pid` will land in `window_id`
+/// (not a sibling document or modal dialog of the same app). Never activates or raises.
+pub fn ensure_background_key_target_safe(pid: u32, window_id: u64) -> Result<(), String> {
+    if pid == 0 || window_id == 0 {
+        return Ok(());
+    }
+    if crate::macos::active_app().pid == pid {
+        return Ok(());
+    }
+    let pid_wins: Vec<WindowInfo> = list_windows(true, 0)
+        .into_iter()
+        .filter(|w| w.pid == pid && w.bounds.width >= 40 && w.bounds.height >= 30)
+        .collect();
+    let pid_wids: Vec<u64> = pid_wins.iter().map(|w| w.window_id).collect();
+    if pid_wids.len() <= 1 {
+        return Ok(());
+    }
+
+    unsafe {
+        let ax_app = AXUIElementCreateApplication(pid as i32);
+        if ax_app.is_null() {
+            return Ok(());
+        }
+        let _ = AXUIElementSetMessagingTimeout(ax_app, 1.0);
+        let initial_focused = focused_window_id_of_pid(ax_app);
+        if evaluate_multi_window_key_safety(window_id, &pid_wids, initial_focused).is_ok() {
+            CFRelease(ax_app);
+            return Ok(());
+        }
+
+        // Try no-raise in-app key window priming via SkyLight event records first, then AXFocusedWindow.
+        let _ = skylight::prime_window_key_without_raise(pid, initial_focused, window_id as u32);
+        let deadline = Instant::now() + Duration::from_millis(180);
+        let mut confirmed = false;
+        while Instant::now() < deadline {
+            if focused_window_id_of_pid(ax_app) == Some(window_id as u32) {
+                confirmed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(35));
+        }
+        if !confirmed {
+            let ax_win = find_ax_window(ax_app, window_id, None);
+            if !ax_win.is_null() {
+                let _ = ax_set_attr(ax_app, "AXFocusedWindow", ax_win);
+                CFRelease(ax_win);
+                thread::sleep(Duration::from_millis(50));
+                confirmed = focused_window_id_of_pid(ax_app) == Some(window_id as u32);
+            }
+        }
+        let final_focused = focused_window_id_of_pid(ax_app);
+        CFRelease(ax_app);
+
+        if confirmed {
+            return Ok(());
+        }
+
+        let blocker_desc = final_focused
+            .map(|fwid| {
+                let title = pid_wins
+                    .iter()
+                    .find(|w| w.window_id == fwid as u64)
+                    .map(|w| w.title.as_str())
+                    .unwrap_or("");
+                if title.is_empty() {
+                    format!("sibling window wid={fwid}")
+                } else {
+                    format!("sibling window \"{title}\" (wid={fwid})")
+                }
+            })
+            .unwrap_or_else(|| "an unresolved sibling window".to_string());
+
+        Err(refusal_err(
+            RefusalCode::BackgroundUnavailable,
+            format!(
+                "Refused background PID keyboard input to wid={window_id} (pid={pid}) because process has {} open windows and keyboard focus stays on {blocker_desc}",
+                pid_wins.len()
+            ),
+            "Inspect/close the blocking sibling dialog, use desktop_act(action='set_value') for exact semantic AX input, or explicitly activate the window first",
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Semantic element actuation with post-action readback (for `desktop_act`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct AxActOutcome {
+    pub delivered_via: String,
+    pub readback_value: Option<String>,
+    pub value_verified: bool,
+}
+
+/// Perform a targeted semantic AX action (`click`, `double_click`, `set_value`, `focus`,
+/// `toggle`, `select`) on the control at `(gx, gy)` inside `(pid, window_id)` with
+/// post-action readback verification.
+pub fn ax_act_in_window(
+    pid: u32,
+    window_id: u64,
+    gx: f64,
+    gy: f64,
+    action: &str,
+    value: Option<&str>,
+    bounds: Option<Bounds>,
+) -> Result<AxActOutcome, String> {
+    if pid == 0 {
+        return Err(refusal_err(
+            RefusalCode::TargetNotFound,
+            "No target application resolved (pid=0)",
+            "Specify a valid app or element_token",
+        ));
+    }
+    let act = action.trim().to_lowercase();
+    unsafe {
+        let ax_app = AXUIElementCreateApplication(pid as i32);
+        if ax_app.is_null() {
+            return Err("AXUIElementCreateApplication returned null".into());
+        }
+        let _ = AXUIElementSetMessagingTimeout(ax_app, 1.5);
+        ensure_process_ax_enabled(pid, ax_app);
+        let (overlays, ax_win) =
+            collect_ax_windows_with_overlays(ax_app, pid, window_id, bounds);
+        if overlays.is_empty() && ax_win.is_null() {
+            CFRelease(ax_app);
+            return Err(refusal_err(
+                RefusalCode::BackgroundUnavailable,
+                format!("AX window wid={window_id} (pid={pid}) could not be resolved"),
+                "Window may be on another Space or closed; refresh with desktop_windows / desktop_inspect_ui",
+            ));
+        }
+
+        // Hit-test via AXUIElementCopyElementAtPosition first (fast & exact), verifying window ownership.
+        let mut target: AXUIElementRef = ptr::null();
+        let mut hit: AXUIElementRef = ptr::null();
+        if AXUIElementCopyElementAtPosition(ax_app, gx as f32, gy as f32, &mut hit) == 0
+            && !hit.is_null()
+        {
+            let hit_wid = ax_element_window_id(hit);
+            if window_id == 0 || hit_wid.map(|w| w as u64 == window_id).unwrap_or(true) {
+                target = hit;
+            } else {
+                CFRelease(hit);
+            }
+        }
+
+        // Fallback to bounding-box walk inside exact window/overlays if hit-test missed.
+        if target.is_null() {
+            struct Best {
+                el: AXUIElementRef,
+                area: f64,
+                visited: usize,
+            }
+            unsafe fn find_at(
+                elem: AXUIElementRef,
+                gx: f64,
+                gy: f64,
+                depth: usize,
+                best: &mut Best,
+            ) {
+                if best.visited >= 700 || depth > 24 || elem.is_null() {
+                    return;
+                }
+                best.visited += 1;
+                if let Some((rx, ry, rw, rh)) = ax_attr_rect(elem) {
+                    if rw > 0.0 && rh > 0.0 {
+                        if gx >= rx - 4.0 && gx <= rx + rw + 4.0 && gy >= ry - 4.0 && gy <= ry + rh + 4.0
+                        {
+                            let area = rw * rh;
+                            if area <= best.area {
+                                if !best.el.is_null() {
+                                    CFRelease(best.el);
+                                }
+                                best.el = CFRetain(elem);
+                                best.area = area;
+                            }
+                        } else if depth > 0 {
+                            return;
+                        }
+                    }
+                }
+                let ch_ref = ax_copy_attr(elem, "AXChildren");
+                if !ch_ref.is_null() {
+                    let cnt = CFArrayGetCount(ch_ref);
+                    for i in 0..cnt {
+                        if best.visited >= 700 {
+                            break;
+                        }
+                        let ch = CFArrayGetValueAtIndex(ch_ref, i);
+                        if !ch.is_null() {
+                            find_at(ch, gx, gy, depth + 1, best);
+                        }
+                    }
+                    CFRelease(ch_ref);
+                }
+            }
+            let mut best = Best {
+                el: ptr::null(),
+                area: f64::INFINITY,
+                visited: 0,
+            };
+            for &ov in &overlays {
+                find_at(ov, gx, gy, 0, &mut best);
+            }
+            if best.el.is_null() && !ax_win.is_null() {
+                find_at(ax_win, gx, gy, 0, &mut best);
+            }
+            target = best.el;
+        }
+
+        let res = match act.as_str() {
+            "set_value" => {
+                let text = value.unwrap_or("");
+                if target.is_null() {
+                    Err(refusal_err(
+                        RefusalCode::TargetNotFound,
+                        format!("No AX element found at ({gx:.0},{gy:.0}) for set_value"),
+                        "Re-run desktop_inspect_ui and target an editable TextField/TextArea token",
+                    ))
+                } else {
+                    let role = ax_attr_str(target, "AXRole");
+                    let _ = ax_set_attr(target, "AXFocused", kCFBooleanTrue);
+                    let cf_val = cfstr(text);
+                    let rc = if !cf_val.is_null() {
+                        let r = ax_set_attr(target, "AXValue", cf_val);
+                        CFRelease(cf_val);
+                        r
+                    } else {
+                        -1
+                    };
+                    if rc == 0 {
+                        thread::sleep(Duration::from_millis(15));
+                        let after = ax_attr_str(target, "AXValue");
+                        let verified = role != "AXWebArea" && (after == text || after.contains(text));
+                        Ok(AxActOutcome {
+                            delivered_via: "ax_set_value".into(),
+                            readback_value: Some(after),
+                            value_verified: verified,
+                        })
+                    } else {
+                        Err(refusal_err(
+                            RefusalCode::BackgroundUnavailable,
+                            format!("AXValue write rejected on {role} (AXError={rc})"),
+                            "Click the field and use desktop_batch write/paste_text or desktop_browser for web inputs",
+                        ))
+                    }
+                }
+            }
+            "focus" => {
+                if !target.is_null() && ax_set_attr(target, "AXFocused", kCFBooleanTrue) == 0 {
+                    Ok(AxActOutcome {
+                        delivered_via: "ax_focus".into(),
+                        readback_value: None,
+                        value_verified: ax_attr_bool(target, "AXFocused").unwrap_or(false),
+                    })
+                } else {
+                    Err(refusal_err(
+                        RefusalCode::BackgroundUnavailable,
+                        "Element does not accept AXFocused in background",
+                        "Use click action instead",
+                    ))
+                }
+            }
+            "select" => {
+                if !target.is_null()
+                    && (ax_set_attr(target, "AXSelected", kCFBooleanTrue) == 0
+                        || ax_perform(target, "AXPick") == 0
+                        || ax_perform(target, "AXPress") == 0)
+                {
+                    let sel = ax_attr_bool(target, "AXSelected").unwrap_or(true);
+                    Ok(AxActOutcome {
+                        delivered_via: "ax_select".into(),
+                        readback_value: Some(sel.to_string()),
+                        value_verified: sel,
+                    })
+                } else {
+                    Err(refusal_err(
+                        RefusalCode::BackgroundUnavailable,
+                        "Element did not accept AXSelected/AXPick",
+                        "Try click action instead",
+                    ))
+                }
+            }
+            "toggle" => {
+                if !target.is_null() {
+                    let before = ax_attr_str(target, "AXValue");
+                    if ax_perform(target, "AXPress") == 0 {
+                        thread::sleep(Duration::from_millis(15));
+                        let after = ax_attr_str(target, "AXValue");
+                        Ok(AxActOutcome {
+                            delivered_via: "ax_toggle".into(),
+                            readback_value: Some(after.clone()),
+                            value_verified: after != before,
+                        })
+                    } else {
+                        Err(refusal_err(
+                            RefusalCode::BackgroundUnavailable,
+                            "AXPress toggle not supported on element",
+                            "Use click action instead",
+                        ))
+                    }
+                } else {
+                    Err(refusal_err(
+                        RefusalCode::TargetNotFound,
+                        "No element found at target coordinates for toggle",
+                        "Refresh with desktop_inspect_ui",
+                    ))
+                }
+            }
+            "click" | "invoke" | "double_click" => {
+                let clicks = if act == "double_click" { 2 } else { 1 };
+                if ax_click_in_window(pid, window_id, gx, gy, "left", clicks, bounds) {
+                    let readback = if !target.is_null() {
+                        let v = ax_attr_str(target, "AXValue");
+                        if v.is_empty() { None } else { Some(v) }
+                    } else {
+                        None
+                    };
+                    Ok(AxActOutcome {
+                        delivered_via: "ax_semantic".into(),
+                        readback_value: readback,
+                        value_verified: true,
+                    })
+                } else {
+                    // Fallback to SkyLight window-local routed pointer event (no cursor hijack).
+                    post_mouse_to_pid(pid, window_id, bounds, K_CG_EVENT_MOUSE_MOVED, gx, gy, K_CG_MOUSE_BUTTON_LEFT, 0, 0);
+                    thread::sleep(Duration::from_millis(5));
+                    for i in 0..clicks {
+                        let st = (i + 1) as i64;
+                        post_mouse_to_pid(pid, window_id, bounds, K_CG_EVENT_LEFT_MOUSE_DOWN, gx, gy, K_CG_MOUSE_BUTTON_LEFT, st, 0);
+                        thread::sleep(Duration::from_millis(16));
+                        post_mouse_to_pid(pid, window_id, bounds, K_CG_EVENT_LEFT_MOUSE_UP, gx, gy, K_CG_MOUSE_BUTTON_LEFT, st, 0);
+                        if i + 1 < clicks {
+                            thread::sleep(Duration::from_millis(60));
+                        }
+                    }
+                    Ok(AxActOutcome {
+                        delivered_via: "skylight_window_pointer".into(),
+                        readback_value: None,
+                        value_verified: false,
+                    })
+                }
+            }
+            other => Err(format!("Unsupported desktop_act action: {other}")),
+        };
+
+        if !target.is_null() {
+            CFRelease(target);
+        }
+        if !ax_win.is_null() {
+            if res.is_ok() {
+                flush_pending_web_updates(pid, ax_app, ax_win);
+            }
+            CFRelease(ax_win);
+        }
+        for ov in overlays {
+            CFRelease(ov);
+        }
+        CFRelease(ax_app);
+        res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_start_stamp_reads_self_and_rejects_zero() {
+        let own = process_start_stamp(std::process::id());
+        assert!(own.is_some(), "current process start stamp must be readable");
+        assert_eq!(process_start_stamp(0), None);
+    }
+
+    #[test]
+    fn ax_enablement_cache_prevents_pid_reuse_aliasing_and_respects_backoff() {
+        let now = Instant::now();
+        let stamp_a = (1000, 1);
+        let stamp_b = (1001, 2);
+        let done = CachedAxEnablement {
+            stamp: stamp_a,
+            state: AxEnableState::Complete,
+        };
+        assert_eq!(should_attempt_ax_enable(Some(&done), Some(stamp_a), now), None);
+        assert_eq!(
+            should_attempt_ax_enable(Some(&done), Some(stamp_b), now),
+            Some(0),
+            "recycled pid with new start stamp must re-enable"
+        );
+
+        let refused = CachedAxEnablement {
+            stamp: stamp_a,
+            state: AxEnableState::Refused {
+                prior_timeouts: 1,
+                at: now,
+            },
+        };
+        assert_eq!(
+            should_attempt_ax_enable(Some(&refused), Some(stamp_a), now + Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            should_attempt_ax_enable(
+                Some(&refused),
+                Some(stamp_a),
+                now + Duration::from_secs(AX_ENABLE_REFUSED_BACKOFF_SECS)
+            ),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn multi_window_key_safety_allows_single_window_and_blocks_wrong_focus() {
+        // Single window always safe
+        assert!(evaluate_multi_window_key_safety(10, &[10], None).is_ok());
+        // Multi-window with exact focus match is safe
+        assert!(evaluate_multi_window_key_safety(10, &[10, 20], Some(10)).is_ok());
+        // Multi-window with sibling focus or unknown focus must refuse
+        assert_eq!(
+            evaluate_multi_window_key_safety(10, &[10, 20], Some(20)),
+            Err(Some(20))
+        );
+        assert_eq!(
+            evaluate_multi_window_key_safety(10, &[10, 20], None),
+            Err(None)
+        );
+    }
 }
