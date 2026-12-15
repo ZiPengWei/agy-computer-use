@@ -1048,6 +1048,8 @@ impl SimplePattern {
 mod tests {
     use super::*;
 
+    static POLICY_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn missing_policy_file_fails_closed() {
         let res = PolicyEngine::from_file(Path::new("/nonexistent/definitely-missing-policy.yaml"));
@@ -1143,6 +1145,7 @@ deny:
 
     #[test]
     fn batch_step_enforces_mapped_deny_and_app_rules() {
+        let _serial = POLICY_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let yaml = r#"
 allow:
   tools: [desktop_batch]
@@ -1175,6 +1178,7 @@ deny:
 
     #[test]
     fn batch_drag_and_drag_to_enforce_policy_deny_and_rules() {
+        let _serial = POLICY_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let yaml = r#"
 allow:
   tools: [desktop_batch]
