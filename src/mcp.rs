@@ -360,7 +360,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "desktop_batch",
-            "description": "Execute a multi-step declarative JSON sequence of desktop & multi-app actions in one round-trip (open_app, inspect_ui, find_text, click_text, wait_text, click_element, act, browser, click, double_click, right_click, move_to, drag_to, draw, draw_path, draw_shape, scroll, write, paste_text, press, key_down, key_up, hotkey, wait_change, wait_stable, sleep, screenshot, clear_hud).",
+            "description": "Execute a multi-step declarative JSON sequence of desktop & multi-app actions in one round-trip (open_app, inspect_ui, find_text, click_text, wait_text, click_element, act, browser, click, double_click, right_click, move_to, drag, drag_to, draw, draw_path, draw_shape, scroll, write, paste_text, press, key_down, key_up, hotkey, wait_change, wait_stable, sleep, screenshot, clear_hud). Atomic 'drag' accepts from:[x1,y1], to:[x2,y2], optional hold_end_ms (default 28ms snap dwell) and system_dnd (for OS QDrag/NSDraggingSession).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -377,7 +377,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "desktop_exec",
-            "description": "Run embedded Rhai script with persistent per-session variables and multi-app handles (e.g. let c = app(\"Calculator\"); c.click_text(\"8\"); let img = c.screenshot(); display(img);). Zero Python or external runtime required.",
+            "description": "Run embedded Rhai script with persistent per-session variables and multi-app handles (e.g. let c = app(\"Calculator\"); c.click_text(\"8\"); c.drag(x1,y1,x2,y2); c.drag_dnd(x1,y1,x2,y2); let img = c.screenshot(); display(img);). Zero Python or external runtime required.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

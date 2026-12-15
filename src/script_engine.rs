@@ -47,6 +47,16 @@ fn val_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
+fn val_point_pair(v: &Value, key: &str) -> Option<(f64, f64)> {
+    let arr = v.get(key)?.as_array()?;
+    if arr.len() < 2 {
+        return None;
+    }
+    let x = arr[0].as_f64().or_else(|| arr[0].as_i64().map(|i| i as f64))?;
+    let y = arr[1].as_f64().or_else(|| arr[1].as_i64().map(|i| i as f64))?;
+    Some((x, y))
+}
+
 fn val_string_list(v: &Value, key: &str) -> Vec<String> {
     v.get(key)
         .and_then(Value::as_array)
@@ -102,10 +112,9 @@ pub fn execute_batch(
                 let wait = val_f64(step, "wait", 2.0);
                 let win = ctrl.open_app(name, bg, wait)?;
                 if let Some(w) = win {
-                    app_cache.insert(
-                        name.to_string(),
-                        AppTarget::from_window(Arc::clone(ctrl), name.to_string(), w.clone()),
-                    );
+                    let mut target = AppTarget::from_window(Arc::clone(ctrl), name.to_string(), w.clone());
+                    target.foreground = !bg;
+                    app_cache.insert(name.to_string(), target);
                     logs.push(format!("[#{idx}] open_app({name}, bg={bg}) -> wid={}", w.window_id));
                 } else {
                     logs.push(format!("[#{idx}] open_app({name}, bg={bg}) launched"));
@@ -333,18 +342,55 @@ pub fn execute_batch(
             "drag_to" => {
                 let x = val_f64(step, "x", 0.0);
                 let y = val_f64(step, "y", 0.0);
-                let dur = val_f64(step, "duration", 0.25);
+                let dur = val_f64(step, "duration", 0.22);
                 let button = val_str(step, "button").unwrap_or("left");
                 let modifiers = val_string_list(step, "modifiers");
-                let straight = val_bool(step, "straight", !modifiers.is_empty());
+                let hold_end_ms = val_u32(step, "hold_end_ms", 28) as u64;
+                let system_dnd = val_bool(step, "system_dnd", false);
                 if let Some(name) = step_app {
                     let mut target = get_or_open_target(name, &mut app_cache, false, true)?;
-                    target.drag_to_ex(x, y, dur, button, &modifiers, straight)?;
+                    target.drag_to_with_opts(x, y, dur, button, &modifiers, hold_end_ms, system_dnd)?;
                     app_cache.insert(name.to_string(), target);
-                    logs.push(format!("[#{idx}] drag_to({name}, {x}, {y}, straight={straight})"));
+                    logs.push(format!(
+                        "[#{idx}] drag_to({name}, {x}, {y}, hold_end_ms={hold_end_ms}, system_dnd={system_dnd})"
+                    ));
                 } else {
-                    ctrl.drag_to_ex(x, y, dur, button, &modifiers, straight)?;
-                    logs.push(format!("[#{idx}] drag_to({x}, {y}, straight={straight})"));
+                    ctrl.drag_to_ex(x, y, dur, button, &modifiers, true)?;
+                    logs.push(format!("[#{idx}] drag_to({x}, {y})"));
+                }
+            }
+            "drag" => {
+                let (x1, y1) = val_point_pair(step, "from").unwrap_or_else(|| {
+                    (val_f64(step, "from_x", 0.0), val_f64(step, "from_y", 0.0))
+                });
+                let (x2, y2) = val_point_pair(step, "to").unwrap_or_else(|| {
+                    let tx = step
+                        .get("to_x")
+                        .or_else(|| step.get("x"))
+                        .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|i| i as f64)))
+                        .unwrap_or(x1);
+                    let ty = step
+                        .get("to_y")
+                        .or_else(|| step.get("y"))
+                        .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|i| i as f64)))
+                        .unwrap_or(y1);
+                    (tx, ty)
+                });
+                let dur = val_f64(step, "duration", 0.22);
+                let button = val_str(step, "button").unwrap_or("left");
+                let modifiers = val_string_list(step, "modifiers");
+                let hold_end_ms = val_u32(step, "hold_end_ms", 28) as u64;
+                let system_dnd = val_bool(step, "system_dnd", false);
+                if let Some(name) = step_app {
+                    let mut target = get_or_open_target(name, &mut app_cache, false, true)?;
+                    target.drag(x1, y1, x2, y2, dur, button, &modifiers, hold_end_ms, system_dnd)?;
+                    app_cache.insert(name.to_string(), target);
+                    logs.push(format!(
+                        "[#{idx}] drag({name}, ({x1},{y1})->({x2},{y2}), hold_end_ms={hold_end_ms}, system_dnd={system_dnd})"
+                    ));
+                } else {
+                    ctrl.drag_between(x1, y1, x2, y2, dur, button, &modifiers, hold_end_ms)?;
+                    logs.push(format!("[#{idx}] drag(({x1},{y1})->({x2},{y2}))"));
                 }
             }
             "draw" | "draw_path" | "draw_shape" => {
@@ -819,7 +865,13 @@ fn build_rhai_engine(ctrl: Arc<DesktopController>, cap: Arc<Mutex<CaptureBuf>>) 
     {
         let d = Arc::clone(&ctrl);
         engine.register_fn("drag_to", move |x: Dynamic, y: Dynamic| -> Result<(), Box<EvalAltResult>> {
-            d.drag_to(dyn_to_f64(x)?, dyn_to_f64(y)?, 0.25, "left").map_err(err_box)
+            d.drag_to(dyn_to_f64(x)?, dyn_to_f64(y)?, 0.22, "left").map_err(err_box)
+        });
+    }
+    {
+        let d = Arc::clone(&ctrl);
+        engine.register_fn("drag", move |x1: Dynamic, y1: Dynamic, x2: Dynamic, y2: Dynamic| -> Result<(), Box<EvalAltResult>> {
+            d.drag_between(dyn_to_f64(x1)?, dyn_to_f64(y1)?, dyn_to_f64(x2)?, dyn_to_f64(y2)?, 0.22, "left", &[], 28).map_err(err_box)
         });
     }
     {
@@ -984,12 +1036,28 @@ fn build_rhai_engine(ctrl: Arc<DesktopController>, cap: Arc<Mutex<CaptureBuf>>) 
     });
     engine.register_fn("drag_to", |a: &mut AppHandle, x: Dynamic, y: Dynamic| -> Result<(), Box<EvalAltResult>> {
         let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
-        g.drag_to(dyn_to_f64(x)?, dyn_to_f64(y)?, 0.10, "left").map_err(err_box)
+        g.drag_to(dyn_to_f64(x)?, dyn_to_f64(y)?, 0.20, "left").map_err(err_box)
     });
     engine.register_fn("drag_to_mod", |a: &mut AppHandle, x: Dynamic, y: Dynamic, modifier: &str| -> Result<(), Box<EvalAltResult>> {
         let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
         let mods = if modifier.trim().is_empty() { vec![] } else { vec![modifier.to_string()] };
-        g.drag_to_ex(dyn_to_f64(x)?, dyn_to_f64(y)?, 0.12, "left", &mods, true).map_err(err_box)
+        g.drag_to_ex(dyn_to_f64(x)?, dyn_to_f64(y)?, 0.20, "left", &mods, true).map_err(err_box)
+    });
+    engine.register_fn("drag", |a: &mut AppHandle, x1: Dynamic, y1: Dynamic, x2: Dynamic, y2: Dynamic| -> Result<(), Box<EvalAltResult>> {
+        let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
+        g.drag(dyn_to_f64(x1)?, dyn_to_f64(y1)?, dyn_to_f64(x2)?, dyn_to_f64(y2)?, 0.22, "left", &[], 28, false).map_err(err_box)
+    });
+    engine.register_fn("drag", |a: &mut AppHandle, x1: Dynamic, y1: Dynamic, x2: Dynamic, y2: Dynamic, duration: Dynamic| -> Result<(), Box<EvalAltResult>> {
+        let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
+        g.drag(dyn_to_f64(x1)?, dyn_to_f64(y1)?, dyn_to_f64(x2)?, dyn_to_f64(y2)?, dyn_to_f64(duration)?, "left", &[], 28, false).map_err(err_box)
+    });
+    engine.register_fn("drag_dnd", |a: &mut AppHandle, x1: Dynamic, y1: Dynamic, x2: Dynamic, y2: Dynamic| -> Result<(), Box<EvalAltResult>> {
+        let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
+        g.drag(dyn_to_f64(x1)?, dyn_to_f64(y1)?, dyn_to_f64(x2)?, dyn_to_f64(y2)?, 0.28, "left", &[], 40, true).map_err(err_box)
+    });
+    engine.register_fn("set_foreground", |a: &mut AppHandle, enabled: bool| -> Result<(), Box<EvalAltResult>> {
+        let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
+        g.set_foreground(enabled).map_err(err_box)
     });
     engine.register_fn("draw_path", |a: &mut AppHandle, pts: Array| -> Result<i64, Box<EvalAltResult>> {
         let points = dyn_points_from_array(pts)?;

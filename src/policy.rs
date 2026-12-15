@@ -147,6 +147,7 @@ pub fn check_batch_step(action: &str, step: &Value, default_app: Option<&str>) -
         "wait_text" => "desktop_wait_text",
         "screenshot" => "desktop_screenshot",
         "draw" | "draw_path" | "draw_shape" => "desktop_draw",
+        "drag" | "drag_to" => "drag",
         "act" | "click_element" | "set_value" => "desktop_act",
         "browser" => "desktop_browser",
         other => other,
@@ -1166,6 +1167,31 @@ deny:
         assert!(check_batch_step("open_app", &json!({"app": "Terminal"}), None).is_err());
 
         // Reset global policy back to unrestricted after test
+        if let Ok(mut g) = policy_lock().write() {
+            *g = PolicyEngine::Unrestricted;
+        }
+    }
+
+    #[test]
+    fn batch_drag_and_drag_to_enforce_policy_deny_and_rules() {
+        let yaml = r#"
+allow:
+  tools: [desktop_batch]
+  rules:
+    - tool: drag
+      constraints:
+        app:
+          allowed: [VideoFusion-macOS]
+"#;
+        let eng = PolicyEngine::from_str_for_test(yaml, "yaml").unwrap();
+        if let Ok(mut g) = policy_lock().write() {
+            *g = eng;
+        }
+        assert!(check_batch_step("drag", &json!({"app": "VideoFusion-macOS", "from": [10, 10], "to": [100, 10]}), None).is_ok());
+        assert!(check_batch_step("drag_to", &json!({"app": "VideoFusion-macOS", "x": 100, "y": 10}), None).is_ok());
+        assert!(check_batch_step("drag", &json!({"app": "WeChat", "from": [10, 10], "to": [100, 10]}), None).is_err());
+        assert!(check_batch_step("drag_to", &json!({"app": "WeChat", "x": 100, "y": 10}), None).is_err());
+
         if let Ok(mut g) = policy_lock().write() {
             *g = PolicyEngine::Unrestricted;
         }

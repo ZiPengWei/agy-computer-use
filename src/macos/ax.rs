@@ -145,6 +145,12 @@ pub struct CFArrayCallBacks {
 extern "C" {
     pub static kCFBooleanTrue: CFTypeRef;
     pub static kCFTypeArrayCallBacks: CFArrayCallBacks;
+    pub static kCFRunLoopDefaultMode: CFStringRef;
+    pub fn CFRunLoopRunInMode(
+        mode: CFStringRef,
+        seconds: f64,
+        return_after_source_handled: bool,
+    ) -> i32;
     pub fn CFStringCreateWithBytes(
         alloc: CFTypeRef,
         bytes: *const u8,
@@ -225,7 +231,9 @@ extern "C" {
 extern "C" {
     pub fn AXIsProcessTrusted() -> bool;
     pub fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+    pub fn AXUIElementCreateSystemWide() -> AXUIElementRef;
     pub fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+    pub fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> i32;
     pub fn AXUIElementCopyAttributeValue(
         element: AXUIElementRef,
         attribute: CFStringRef,
@@ -676,12 +684,45 @@ unsafe fn extract_descendant_text(elem: AXUIElementRef, max_depth: usize) -> Str
     walk_txt(elem, 0, max_depth, &mut visited)
 }
 
+pub fn ax_focused_app_pid() -> Option<u32> {
+    unsafe {
+        let sys = AXUIElementCreateSystemWide();
+        if sys.is_null() {
+            return None;
+        }
+        let app_el = ax_copy_attr(sys, "AXFocusedApplication");
+        CFRelease(sys);
+        if app_el.is_null() {
+            return None;
+        }
+        let mut pid: i32 = 0;
+        let rc = AXUIElementGetPid(app_el, &mut pid);
+        CFRelease(app_el);
+        if rc == 0 && pid > 0 {
+            Some(pid as u32)
+        } else {
+            None
+        }
+    }
+}
+
 pub fn activate_pid_window(pid: u32, window_id: u64, bounds: Option<Bounds>) -> bool {
     if pid == 0 {
         return false;
     }
     let _pool = AutoReleasePool::new();
     let mut ok = false;
+    let eff_wid = if window_id > 0 {
+        window_id as u32
+    } else {
+        pid_windows_snapshot(pid)
+            .first()
+            .map(|(w, _)| *w as u32)
+            .unwrap_or(0)
+    };
+    if eff_wid > 0 && skylight::set_front_process_window(pid, eff_wid) {
+        ok = true;
+    }
     unsafe {
         let app: *mut Object = msg_send![
             class!(NSRunningApplication),
@@ -1291,7 +1332,8 @@ pub fn ax_click_in_window(
             walk_hit(ax_win, &mut chain, 0, false, &mut st);
         }
 
-        let max_control_area = (bounds.map(|b| b.area()).unwrap_or(900_000.0) * 0.12).max(48_000.0);
+        let max_control_area = 36_000.0;
+        let max_row_cell_area = 16_000.0;
         let mut ok = false;
         if !st.best_chain.is_empty() {
             let take_n = st.best_chain.len().min(5);
@@ -1301,13 +1343,10 @@ pub fn ax_click_in_window(
                 .copied()
                 .collect();
 
-            let mut focused_editable = false;
             for &el in candidates.iter().take(3) {
                 let role = ax_attr_str(el, "AXRole");
                 if is_editable_role(&role) {
-                    if ax_set_attr(el, "AXFocused", kCFBooleanTrue) == 0 {
-                        focused_editable = true;
-                    }
+                    let _ = ax_set_attr(el, "AXFocused", kCFBooleanTrue);
                     break;
                 }
             }
@@ -1327,8 +1366,13 @@ pub fn ax_click_in_window(
                 for &el in &candidates {
                     let role = ax_attr_str(el, "AXRole");
                     if is_actionable_role(&role) {
+                        let limit = if matches!(role.as_str(), "AXRow" | "AXCell") {
+                            max_row_cell_area
+                        } else {
+                            max_control_area
+                        };
                         let within_control_size = ax_attr_rect(el)
-                            .map(|(_, _, rw, rh)| rw > 0.0 && rh > 0.0 && (rw * rh) <= max_control_area)
+                            .map(|(_, _, rw, rh)| rw > 0.0 && rh > 0.0 && (rw * rh) <= limit)
                             .unwrap_or(false);
                         if within_control_size {
                             ordered.push(el);
@@ -1369,9 +1413,6 @@ pub fn ax_click_in_window(
                         ok = true;
                         break 'outer;
                     }
-                }
-                if !ok && focused_editable {
-                    ok = true;
                 }
             }
         }
@@ -1529,15 +1570,11 @@ static PID_WINDOWS_CACHE: OnceLock<Mutex<HashMap<u32, (Instant, Vec<(u64, Bounds
     OnceLock::new();
 static LAST_MOUSE_BY_WIN: OnceLock<Mutex<HashMap<u64, (f64, f64)>>> = OnceLock::new();
 static ACTIVE_DRAG_TARGET: OnceLock<Mutex<HashMap<u32, (u64, Option<Bounds>)>>> = OnceLock::new();
-static BG_KEY_PRIMED_WIN: OnceLock<Mutex<HashMap<u32, (u32, Instant)>>> = OnceLock::new();
+static BG_KEY_PRIMED_WIN: OnceLock<Mutex<HashMap<u32, (u32, u64, Instant)>>> = OnceLock::new();
 
-unsafe fn ensure_background_key_window(
-    pid: u32,
-    eff_wid: u64,
-    eff_bounds: Option<Bounds>,
-    target_gx: Option<f64>,
-    target_gy: Option<f64>,
-) {
+/// Prime a background window's in-process key/active state without raising Z-order,
+/// stealing OS foreground focus, moving the physical mouse, or injecting any phantom UI click.
+unsafe fn ensure_background_key_window(pid: u32, eff_wid: u64) {
     if pid == 0 || eff_wid == 0 {
         return;
     }
@@ -1547,18 +1584,19 @@ unsafe fn ensure_background_key_window(
     }
     let map = BG_KEY_PRIMED_WIN.get_or_init(|| Mutex::new(HashMap::new()));
     let now = Instant::now();
-    let mut need_click_prime = true;
     if let Ok(mut guard) = map.lock() {
-        if let Some(&(prev_front, ts)) = guard.get(&pid) {
-            if prev_front == front_pid {
-                if now.duration_since(ts) < Duration::from_millis(1500) {
-                    return;
-                }
-                need_click_prime = false;
+        if let Some(&(prev_front, prev_wid, ts)) = guard.get(&pid) {
+            if prev_front == front_pid
+                && prev_wid == eff_wid
+                && now.duration_since(ts) < Duration::from_millis(1500)
+            {
+                return;
             }
         }
-        guard.insert(pid, (front_pid, now));
+        guard.insert(pid, (front_pid, eff_wid, now));
     }
+
+    let _ = skylight::prime_window_key_fast(pid, eff_wid as u32);
 
     let _pool = AutoReleasePool::new();
     let ns_ev: *mut Object = msg_send![
@@ -1577,76 +1615,6 @@ unsafe fn ensure_background_key_window(
         let cg_ev: CGEventRef = msg_send![ns_ev, CGEvent];
         if !cg_ev.is_null() {
             skylight::post_event_to_pid(pid, cg_ev, false);
-        }
-    }
-
-    if need_click_prime {
-        if let Some(b) = eff_bounds.filter(|b| b.width >= 360 && b.height >= 260) {
-            let wx = 84.0;
-            let wy = 14.0;
-            let gx = (b.x as f64) + wx;
-            let gy = (b.y as f64) + wy;
-            let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE);
-            for etype in [K_CG_EVENT_LEFT_MOUSE_DOWN, K_CG_EVENT_LEFT_MOUSE_UP] {
-                let ev = CGEventCreateMouseEvent(src, etype, CGPoint { x: gx, y: gy }, K_CG_MOUSE_BUTTON_LEFT);
-                if !ev.is_null() {
-                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, 1);
-                    CGEventSetDoubleValueField(
-                        ev,
-                        K_CG_MOUSE_EVENT_PRESSURE,
-                        if etype == K_CG_EVENT_LEFT_MOUSE_DOWN { 1.0 } else { 0.0 },
-                    );
-                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_WINDOW_NUMBER, eff_wid as i64);
-                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER, eff_wid as i64);
-                    CGEventSetIntegerValueField(
-                        ev,
-                        K_CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_THAT_CAN_HANDLE,
-                        eff_wid as i64,
-                    );
-                    CGEventSetWindowLocation(ev, CGPoint { x: wx, y: wy });
-                    skylight::post_event_to_pid(pid, ev, false);
-                    CFRelease(ev as CFTypeRef);
-                }
-                if etype == K_CG_EVENT_LEFT_MOUSE_DOWN {
-                    thread::sleep(Duration::from_millis(4));
-                }
-            }
-            thread::sleep(Duration::from_millis(24));
-            if let (Some(tgx), Some(tgy)) = (target_gx, target_gy) {
-                let mv = CGEventCreateMouseEvent(
-                    src,
-                    K_CG_EVENT_MOUSE_MOVED,
-                    CGPoint { x: tgx, y: tgy },
-                    K_CG_MOUSE_BUTTON_LEFT,
-                );
-                if !mv.is_null() {
-                    CGEventSetIntegerValueField(mv, K_CG_MOUSE_EVENT_WINDOW_NUMBER, eff_wid as i64);
-                    CGEventSetIntegerValueField(mv, K_CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER, eff_wid as i64);
-                    CGEventSetIntegerValueField(
-                        mv,
-                        K_CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_THAT_CAN_HANDLE,
-                        eff_wid as i64,
-                    );
-                    CGEventSetWindowLocation(
-                        mv,
-                        CGPoint {
-                            x: tgx - (b.x as f64),
-                            y: tgy - (b.y as f64),
-                        },
-                    );
-                    skylight::post_event_to_pid(pid, mv, false);
-                    CFRelease(mv as CFTypeRef);
-                }
-                if let Ok(mut g) = LAST_MOUSE_BY_WIN.get_or_init(|| Mutex::new(HashMap::new())).lock() {
-                    g.insert(eff_wid, (tgx, tgy));
-                }
-                thread::sleep(Duration::from_millis(6));
-            }
-            if !src.is_null() {
-                CFRelease(src as CFTypeRef);
-            }
-        } else {
-            thread::sleep(Duration::from_millis(15));
         }
     }
 }
@@ -1772,8 +1740,8 @@ pub fn post_mouse_to_pid(
     let pressure = if is_down || is_drag { 1.0 } else { 0.0 };
 
     unsafe {
-        if is_down && eff_wid > 0 {
-            ensure_background_key_window(pid, eff_wid, eff_bounds, Some(gx), Some(gy));
+        if (is_down || event_type == K_CG_EVENT_MOUSE_MOVED) && eff_wid > 0 {
+            ensure_background_key_window(pid, eff_wid);
         }
         let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE);
         let ev = CGEventCreateMouseEvent(src, event_type, CGPoint { x: gx, y: gy }, cg_button);
@@ -2601,7 +2569,7 @@ pub fn ax_drive_file_dialog(
     }
     // Keep host app silently in its current Z-order; never pop the window to top
     unsafe {
-        ensure_background_key_window(pid, window_id, None, None, None);
+        ensure_background_key_window(pid, window_id);
     }
 
     unsafe {
@@ -3023,6 +2991,70 @@ fn should_attempt_ax_enable(
     }
 }
 
+static QT_FAMILY_CACHE: OnceLock<Mutex<HashMap<u32, (ProcessStartStamp, bool)>>> = OnceLock::new();
+
+pub fn is_qt_family(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let stamp = process_start_stamp(pid);
+    let cache = QT_FAMILY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(st) = stamp {
+        if let Ok(g) = cache.lock() {
+            if let Some(&(cached_st, val)) = g.get(&pid) {
+                if cached_st == st {
+                    return val;
+                }
+            }
+        }
+    }
+    let detected = {
+        let _pool = AutoReleasePool::new();
+        let mut found = false;
+        unsafe {
+            let app: *mut Object = msg_send![
+                class!(NSRunningApplication),
+                runningApplicationWithProcessIdentifier: pid as i32
+            ];
+            if !app.is_null() {
+                let name = nsstring_to_string(msg_send![app, localizedName]).to_lowercase();
+                let bid = nsstring_to_string(msg_send![app, bundleIdentifier]).to_lowercase();
+                if name.contains("videofusion")
+                    || name.contains("jianying")
+                    || bid.contains("com.lemon.lvpro")
+                    || bid.contains("com.lemon.lvoverseas")
+                {
+                    found = true;
+                } else {
+                    let bundle_url: *mut Object = msg_send![app, bundleURL];
+                    if !bundle_url.is_null() {
+                        let path_obj: *mut Object = msg_send![bundle_url, path];
+                        let path = nsstring_to_string(path_obj);
+                        if !path.is_empty() {
+                            let contents = std::path::Path::new(&path).join("Contents");
+                            let fw = contents.join("Frameworks");
+                            if fw.join("QtGui.framework").exists()
+                                || fw.join("QtCore.framework").exists()
+                                || contents.join("PlugIns/platforms/libqcocoa.dylib").exists()
+                                || contents.join("Plugins/platforms/libqcocoa.dylib").exists()
+                            {
+                                found = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        found
+    };
+    if let Some(st) = stamp {
+        if let Ok(mut g) = cache.lock() {
+            g.insert(pid, (st, detected));
+        }
+    }
+    detected
+}
+
 fn is_chromium_or_cef_family(pid: u32) -> bool {
     let _pool = AutoReleasePool::new();
     unsafe {
@@ -3058,8 +3090,6 @@ fn is_chromium_or_cef_family(pid: u32) -> bool {
             "lark",
             "dingtalk",
             "wework",
-            "videofusion",
-            "capcut",
             "spotify",
         ];
         if KNOWN.iter().any(|k| name.contains(k) || bid.contains(k)) {
@@ -3210,6 +3240,28 @@ unsafe fn ensure_process_ax_enabled(pid: u32, ax_app: AXUIElementRef) {
         (true, false, false, false)
     } else if rc_manual != K_AX_ERROR_ATTRIBUTE_UNSUPPORTED {
         // Transient error: do not cache NotNeeded.
+        return;
+    } else if is_qt_family(pid) {
+        // Qt's QCocoaAccessibility wakes on AXEnhancedUserInterface with no AXWebArea subtree.
+        let _ = ax_set_attr(ax_app, "AXEnhancedUserInterface", kCFBooleanTrue);
+        let pid_wids: HashSet<u64> = pid_windows_snapshot(pid)
+            .into_iter()
+            .map(|(w, _)| w)
+            .collect();
+        if let Ok(mut zmap) = zero_ax_cache().lock() {
+            zmap.retain(|w, _| !pid_wids.contains(w));
+        }
+        if let Some(st) = stamp {
+            if let Ok(mut g) = ax_enablement_cache().lock() {
+                g.insert(
+                    pid,
+                    CachedAxEnablement {
+                        stamp: st,
+                        state: AxEnableState::Complete,
+                    },
+                );
+            }
+        }
         return;
     } else if !is_chromium_or_cef_family(pid) {
         (false, false, false, true)

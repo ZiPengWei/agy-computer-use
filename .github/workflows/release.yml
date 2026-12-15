@@ -126,20 +126,21 @@ jobs:
           ## 简体中文 (__TAG__)
 
           ### 核心更新
-          - **macOS Electron / Chromium / CEF 动态无障碍唤醒与 SkyLight 精确后台投递**：
-            - 新增基于内核进程启动时间戳（`proc_pidinfo`）的动态 AX 唤醒机制（优先 `AXManualAccessibility`，自动回退 `AXEnhancedUserInterface` 并做有界等待），自动解锁 Edge / Chrome / VS Code / 飞书 / 钉钉 / Claude / 剪映等应用的原生控件树，零 PID 复用污染。
-            - 新增后台被遮挡窗口 `AXWebArea` 零副作用 hit-test 脏树刷新与匿名布局容器深度豁免，彻底解决多层 DOM 嵌套扫不到按钮的问题。
-            - 升级 `SkyLight` 动态符号桥接（`SLEventPostToPid` + macOS 15+ `SLSEventAuthenticationMessage` 键盘认证兼容 macOS 14 防崩溃 + 无置顶 Key Window 切换），修复 `find_ax_window` 串窗回退隐患，并新增同 PID 多窗口后台按键防串窗守卫。
-          - **Windows 原生 COM `UI Automation (UIA)`、D3D11 `WGC` 后台截图与 UIPI 提权检测**：
-            - 引入微软官方纯 Rust `windows` 绑定（零运行时 DLL 依赖、静态 CRT 链接），实现单次 RPC 批量缓存的 `IUIAutomationCacheRequest` 树扫描，全面覆盖 WPF / WinUI 3 / UWP / Electron / 浏览器现代应用，并优先使用后台 `Invoke` / `Toggle` / `SelectionItem` / `ValuePattern`（带回读校验）。
-            - 新增 D3D11 `Windows.Graphics.Capture (WGC)`（硬件 + WARP 自动回退）在 `PrintWindow` 返回黑屏时无缝接管 DirectComposition / DXGI 窗口捕获，杜绝遮挡前台画面串图。
-            - 新增 Windows UIPI 访问令牌完整性级别检测，遇高权限管理员窗口事前明确返回 `[REFUSAL:background_uipi_blocked]`。
-          - **防漂移状态化令牌、`desktop_act` 动作回读与结构化拒绝契约**：
-            - `desktop_inspect_ui` 与 `desktop_screenshot` 自动签发 `snapshot_id`、`tree_revision`、控件 `token`（`el_X_Y`）与 `capture_id`（`cap_N`）；支持窗口纯平移自动重定位，窗口缩放或控件消失时自动拦截并返回标准结构化拒绝码（`snapshot_stale` / `capture_stale` / `background_unavailable` / `background_uipi_blocked` / `cdp_not_bound` / `policy_denied`）及 MCP `structuredContent`。
-            - 新增高精度语义工具 **`desktop_act`**（支持 `click`、`double_click`、`set_value`、`focus`、`toggle`、`select` 及动作后回读校验）。
-          - **纯 Rust 零依赖环回 CDP 浏览器直控与参数级安全策略沙盒**：
-            - 新增 **`desktop_browser`**（基于标准库 `TcpStream` 与内置 RFC 6455 WebSocket 实现，严格限制 `127.0.0.1`/`::1`/`localhost` 环回连接、显式 Profile 授权与多窗口唯一绑定，支持 `targets`、`inspect`、`navigate`、`click`、`set_value` 与显式 `eval`）。
-            - 新增参数级安全策略引擎（`COMPUTER_USE_POLICY_FILE`）：支持 JSON / YAML 策略文件、启动期 Fail-closed 硬校验、`allow.tools`/`deny.tools`/`allow.rules` 参数约束及 `desktop_batch` 逐步鉴权。
+          - **macOS Qt / 剪映专业版 / 自绘无边框窗口零幻影后台直控**：
+            - 重构 `SkyLight` 后台 Key Window 预热（`prime_window_key_fast` 仅发送 `0x0D` 焦点记录，彻底移除 `(0, 0)` 与 `(84, 14)` 幻影点击预热），并在 `MouseMoved` 与 `MouseDown` 前置同步预热焦点，彻底解决剪映专业版（`VideoFusion-macOS`）及 Qt 自绘界面后台悬停失灵、误点标题栏菜单与首次点击吞事件问题。
+            - 独立拆分 `is_qt_family`（自动识别 `QtGui.framework` / `libqcocoa.dylib` / `videofusion` / `com.lemon.lvpro`），直接启用 `AXEnhancedUserInterface` 并跳过 `3 × 800ms` Chromium `AXWebArea` 轮询等待，大幅提速 Qt 应用 UI 树扫描。
+            - 修复 OCR 命中与纯坐标点击被外层大面积 `AXGroup` 容器（`AXPress`）截胡吞掉的缺陷：坐标点击与 OCR 视觉命中强制走真实窗口内坐标点击，并将 `ax_click_in_window` 容器面积阈值收紧至 `36,000 px²`（`AXRow` / `AXCell` 为 `16,000 px²`）。
+          - **零弧线精准直线拖拽（`drag`）与磁吸驻留（Snap Dwell）**：
+            - 修复拖拽过程中叠加人类正弦弧线偏移导致精细时间线垂直脱轨的缺陷：拖拽态（`dragging=true`）强制零弧线绝对直线插值。
+            - 新增原子拖拽动作（`desktop_batch` `"drag"` 步骤及 Rhai `drag(x1, y1, x2, y2)` / `drag(x1, y1, x2, y2, dur)`）：内置 `+4px` / `+10px` 拖拽阈值唤醒微步、线性平滑插值及末端 `hold_end_ms`（默认 `28ms`）磁吸对齐驻留后再松开鼠标，大幅提升剪映时间线裁剪与滑块调节精度。
+          - **全局快捷键防串窗守卫（`bound_key_target`）**：
+            - 移除未绑定目标时默认回退到当前前台窗口发送按键的危险行为：未通过 `app` / `app_bg` 绑定目标的全局 `press` / `hotkey` / `key_down` / `write` / `paste` 现直接返回结构化拒绝 `[REFUSAL:target_not_found]`，彻底杜绝用户在副屏切回微信/钉钉打字时被误发快捷键。
+          - **双熔断受控前台会话（`ForegroundGuard`）与系统级跨面板拖放（`drag_dnd`）**：
+            - 针对操作系统级 `QDrag::exec()` / `NSDraggingSession` 跨面板素材拖放，新增 Rhai `drag_dnd(x1, y1, x2, y2)`、`t.set_foreground(bool)` 及 `desktop_batch` `"drag"` 的 `system_dnd: true` 模式。
+            - 内置 `ForegroundGuard` 双重硬件级熔断器：**焦点丢失熔断**（目标应用失去前台焦点立即中止并返回 `[REFUSAL:focus_lost]`）与 **物理鼠标介入熔断**（检测到用户移动物理鼠标偏离预期轨迹 `> 18px` 立即中止并返回 `[REFUSAL:user_intervention]`），动作结束后（含熔断退出）自动释放按键并将物理光标归位至接管前坐标。
+          - **macOS 14–26+ 前台激活与长驻进程实时焦点检测修复**：
+            - 引入 `_SLPSSetFrontProcessWithOptions`（`SkyLight`）替代在 macOS 14+ 已失效的 `NSApplicationActivateIgnoringOtherApps`，修复 `app_bg(name, false)` / `desktop_open_app(background=false)` 无法唤起目标应用的问题。
+            - 修复无 RunLoop 的长驻 `mcp` 守护进程中 `NSWorkspace.frontmostApplication` 缓存冻结的缺陷：结合 `CFRunLoopRunInMode` 微泵与 `AXFocusedApplication` 实时查询当前真实活跃应用，并为应用包索引新增 60s TTL 缓存。
 
           ### 快速安装与一键升级
           - **已安装 `v2.3.0+` 用户**：直接在 Antigravity 侧边栏打开 **Computer Use 控制台**，点击 **「检查更新」 → 「一键升级至 __TAG__」** 即可自动完成原子热替换并重载服务（也可运行 `run-cli.sh update` / `run-cli.cmd update`）。
@@ -152,20 +153,21 @@ jobs:
           ## English (__TAG__)
 
           ### Key Highlights
-          - **macOS Electron / Chromium / CEF Dynamic AX Enablement & SkyLight Background Delivery**:
-            - Automatic process-lifetime-keyed (`proc_pidinfo`) `AXManualAccessibility` / `AXEnhancedUserInterface` enablement unlocks native control trees for Chrome, Edge, VS Code, Electron, and CEF desktop apps without PID-reuse aliasing.
-            - Added zero-side-effect `AXWebArea` hit-test flushing for occluded Chromium windows and anonymous container depth exemption so deeply nested DOM trees remain fully inspectable.
-            - Upgraded background delivery with runtime-resolved `SkyLight` SPIs (`SLEventPostToPid`, macOS 15+ `SLSEventAuthenticationMessage` with Sonoma selector guard, and no-raise key-window priming), fixed sibling-window fallback in `find_ax_window`, and added same-PID multi-window background keyboard safety guards.
-          - **Windows Native COM `UI Automation (UIA)`, D3D11 `WGC` Capture & UIPI Detection**:
-            - Added native batched `IUIAutomationCacheRequest` tree scanning and background `Invoke`/`Toggle`/`SelectionItem`/`ValuePattern` actuation (with readback verification) covering WPF, WinUI 3, UWP, Electron, and Chromium apps with static CRT linking and zero runtime dependencies.
-            - Added D3D11 `Windows.Graphics.Capture (WGC)` (hardware + WARP fallback) to automatically take over when `PrintWindow` produces black DirectComposition/DXGI frames without leaking occluding foreground windows.
-            - Added Windows UIPI integrity-level verification returning structured `[REFUSAL:background_uipi_blocked]` before messaging elevated administrator windows.
-          - **Drift-Guarded Stateful Tokens, `desktop_act` Readback & Structured Refusal Contract**:
-            - `desktop_inspect_ui` and `desktop_screenshot` now emit `snapshot_id`, `tree_revision`, per-element `token` (`el_X_Y`), and `capture_id` (`cap_N`), automatically rebasing pure translations while refusing resized windows or vanished controls with structured `[REFUSAL:...]` codes and MCP `structuredContent`.
-            - Added **`desktop_act`** for token-addressed semantic control (`click`, `double_click`, `set_value`, `focus`, `toggle`, `select`) with post-action readback verification.
-          - **Pure-Rust Loopback CDP Bridge & Fail-Closed Policy Sandbox**:
-            - Added **`desktop_browser`** (zero-dependency `TcpStream` RFC 6455 loopback CDP client enforcing literal `127.0.0.1`/`::1`/`localhost`, explicit existing-profile consent, and unique-or-refuse native window binding for `targets`, `inspect`, `navigate`, `click`, `set_value`, and opt-in `eval`).
-            - Added `COMPUTER_USE_POLICY_FILE` JSON/YAML security policy engine with fail-closed startup, allow/deny rules, numeric/string/pattern argument constraints, and per-step `desktop_batch` enforcement.
+          - **Zero-Phantom Background Control for Qt, Jianying Pro & Frameless Custom-Drawn Apps**:
+            - Rebuilt `SkyLight` background key-window priming (`prime_window_key_fast` now emits only the `0x0D` focus record, eliminating `(0, 0)` and `(84, 14)` phantom priming clicks) and primed focus prior to both `MouseMoved` and `MouseDown`, fixing hover/click drops and accidental titlebar clicks in Qt custom-drawn apps such as Jianying Pro (`VideoFusion-macOS`).
+            - Split `is_qt_family` detection (`QtGui.framework`, `libqcocoa.dylib`, `videofusion`, `com.lemon.lvpro`) from Chromium/CEF so Qt apps enable `AXEnhancedUserInterface` immediately without waiting for `3 × 800ms` `AXWebArea` polling timeouts.
+            - Prevented outer container `AXPress` hijacking on OCR and raw coordinate clicks (forcing coordinate delivery for non-AX hits and tightening `ax_click_in_window` container area caps to `36,000 px²`, or `16,000 px²` for `AXRow`/`AXCell`).
+          - **Zero-Arc Straight-Line Drag (`drag`) & Snap Dwell**:
+            - Disabled human-curve sine arcing whenever `dragging=true` so timeline trims and slider drags travel along an exact straight line with zero perpendicular drift.
+            - Added atomic drag actions (`"drag"` step in `desktop_batch` and `drag(x1, y1, x2, y2)` / `drag(x1, y1, x2, y2, dur)` in Rhai) featuring `+4px` / `+10px` drag-threshold wake micro-steps, linear interpolation, and configurable `hold_end_ms` (default `28ms`) snap dwell before mouse-up.
+          - **Bound-Target Keyboard Leak Guard (`bound_key_target`)**:
+            - Unbound global `press`, `hotkey`, `key_down`, `write`, and `paste` calls no longer fall back to whatever window the user is currently typing in; they now fail closed with `[REFUSAL:target_not_found]` unless explicitly bound via `app(...)` / `app_bg(...)`.
+          - **Dual-Breaker Scoped Foreground Guard (`ForegroundGuard`) & OS Drag-and-Drop (`drag_dnd`)**:
+            - Added `drag_dnd(x1, y1, x2, y2)`, `t.set_foreground(bool)` in Rhai, and `system_dnd: true` on `desktop_batch` `"drag"` for OS-level `QDrag::exec()` / `NSDraggingSession` cross-pane media drops.
+            - Guarded every foreground physical step with two hardware-level circuit breakers — **Focus-Loss Breaker** (`[REFUSAL:focus_lost]` if the target loses focus) and **User-Mouse-Intervention Breaker** (`[REFUSAL:user_intervention]` if physical cursor deviates `> 18px` from expected path) — while automatically releasing mouse state and restoring the user's original cursor coordinates on exit.
+          - **macOS 14–26+ Foreground Activation & Non-RunLoop Live Focus Tracking**:
+            - Wired `_SLPSSetFrontProcessWithOptions` (`SkyLight`) for reliable foreground activation on macOS 14/15/26+ where `NSApplicationActivateIgnoringOtherApps` is a no-op.
+            - Fixed stale `NSWorkspace.frontmostApplication` reads in long-lived non-RunLoop `mcp` daemons via `CFRunLoopRunInMode` pumping + `AXFocusedApplication` live queries, and added a 60s TTL cache for installed bundle resolution.
 
           ### Quick Install & One-Click Upgrade
           - **Existing `v2.3.0+` Users**: Open the built-in **Computer Use** dashboard in Antigravity's sidebar and click **Check Updates → Upgrade to __TAG__** for atomic in-place hot self-upgrade (or run `run-cli.sh update` / `run-cli.cmd update`).
@@ -174,7 +176,7 @@ jobs:
             - **Windows**: Double-click `install-windows.bat` or run `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`
           EOF
           sed -i "s/__TAG__/${TAG_NAME}/g" release_notes.md
-          REL_TITLE="${TAG_NAME} - Electron 动态 AX 唤醒、Windows 原生 UIA/WGC、防漂移令牌与环回 CDP 套件 / Electron Dynamic AX, Windows Native UIA/WGC, Stateful Tokens & Loopback CDP Suite"
+          REL_TITLE="${TAG_NAME} - Qt/剪映零盲点后台直控、直线磁吸拖拽、防串键守卫与双熔断受控拖放 / Zero-Phantom Qt Control, Straight Snap Drag, Key-Leak Guard & Dual-Breaker DND"
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" \
               dist/computer-use-plugin.zip \

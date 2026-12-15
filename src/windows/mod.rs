@@ -837,6 +837,31 @@ pub fn post_click_in_window(
     mk_mods: usize,
     use_physical: bool,
 ) -> Result<(), String> {
+    post_click_in_window_ex(
+        window_id,
+        gx,
+        gy,
+        button,
+        clicks,
+        interval_ms,
+        mk_mods,
+        use_physical,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn post_click_in_window_ex(
+    window_id: u64,
+    gx: f64,
+    gy: f64,
+    button: &str,
+    clicks: u32,
+    interval_ms: u64,
+    mk_mods: usize,
+    use_physical: bool,
+    allow_uia_invoke: bool,
+) -> Result<(), String> {
     if use_physical {
         let (dn, up) = phys_btn_flags(button)?;
         unsafe {
@@ -857,7 +882,8 @@ pub fn post_click_in_window(
     }
     uia::check_uipi_for_window(window_id)?;
 
-    if button.eq_ignore_ascii_case("left")
+    if allow_uia_invoke
+        && button.eq_ignore_ascii_case("left")
         && mk_mods == 0
         && clicks <= 1
         && uia::uia_click_at_point(window_id, gx, gy, clicks)

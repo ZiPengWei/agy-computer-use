@@ -11,6 +11,8 @@ pub enum RefusalCode {
     PolicyDenied,
     CdpNotBound,
     TargetNotFound,
+    FocusLost,
+    UserIntervention,
 }
 
 impl RefusalCode {
@@ -24,13 +26,19 @@ impl RefusalCode {
             Self::PolicyDenied => "policy_denied",
             Self::CdpNotBound => "cdp_not_bound",
             Self::TargetNotFound => "target_not_found",
+            Self::FocusLost => "focus_lost",
+            Self::UserIntervention => "user_intervention",
         }
     }
 
     pub fn is_retryable(self) -> bool {
         matches!(
             self,
-            Self::SnapshotStale | Self::CaptureStale | Self::BackgroundOccluded | Self::TargetNotFound
+            Self::SnapshotStale
+                | Self::CaptureStale
+                | Self::BackgroundOccluded
+                | Self::TargetNotFound
+                | Self::FocusLost
         )
     }
 
@@ -44,6 +52,8 @@ impl RefusalCode {
             "policy_denied" => Some(Self::PolicyDenied),
             "cdp_not_bound" => Some(Self::CdpNotBound),
             "target_not_found" => Some(Self::TargetNotFound),
+            "focus_lost" => Some(Self::FocusLost),
+            "user_intervention" => Some(Self::UserIntervention),
             _ => None,
         }
     }
@@ -134,5 +144,26 @@ mod tests {
         assert_eq!(parsed_u["error"]["code"], "background_uipi_blocked");
         assert_eq!(parsed_u["error"]["hint"], "");
         assert_eq!(parsed_u["error"]["retryable"], false);
+    }
+
+    #[test]
+    fn focus_lost_and_user_intervention_roundtrip() {
+        let f = refusal_err(
+            RefusalCode::FocusLost,
+            "Target window lost foreground focus",
+            "Re-activate or use background mode",
+        );
+        let pf = parse_refusal_json(&f).expect("focus_lost must parse");
+        assert_eq!(pf["error"]["code"], "focus_lost");
+        assert_eq!(pf["error"]["retryable"], true);
+
+        let u = refusal_err(
+            RefusalCode::UserIntervention,
+            "User moved physical mouse",
+            "Yielding control to user",
+        );
+        let pu = parse_refusal_json(&u).expect("user_intervention must parse");
+        assert_eq!(pu["error"]["code"], "user_intervention");
+        assert_eq!(pu["error"]["retryable"], false);
     }
 }

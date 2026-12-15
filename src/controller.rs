@@ -223,6 +223,7 @@ mod plat {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn post_click(
         pid: u32,
         window_id: u64,
@@ -234,6 +235,7 @@ mod plat {
         bounds: Option<Bounds>,
         modifiers: &[String],
         use_physical: bool,
+        allow_ax_press: bool,
     ) -> Result<(), String> {
         let (down_ev, up_ev, _, cg_btn) = ax::button_event_types(button)?;
         let count = clicks.max(1);
@@ -243,7 +245,10 @@ mod plat {
             if pid == 0 {
                 return Err("No target application window resolved (pid=0); specify 'app' so the physical mouse is never hijacked.".into());
             }
-            if flags == 0 && ax::ax_click_in_window(pid, window_id, gx, gy, button, count, bounds) {
+            if flags == 0
+                && allow_ax_press
+                && ax::ax_click_in_window(pid, window_id, gx, gy, button, count, bounds)
+            {
                 return Ok(());
             }
             ax::post_mouse_to_pid(pid, window_id, bounds, 5, gx, gy, cg_btn, 0, flags);
@@ -634,6 +639,7 @@ mod plat {
         windows::post_move_in_window(window_id, gx, gy, dragging, button, mk_mods, use_physical)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn post_click(
         _pid: u32,
         window_id: u64,
@@ -645,9 +651,10 @@ mod plat {
         _bounds: Option<Bounds>,
         modifiers: &[String],
         use_physical: bool,
+        allow_ax_press: bool,
     ) -> Result<(), String> {
         let mk_mods = windows::modifiers_to_mk_flags(modifiers);
-        windows::post_click_in_window(
+        windows::post_click_in_window_ex(
             window_id,
             gx,
             gy,
@@ -656,6 +663,7 @@ mod plat {
             interval_ms,
             mk_mods,
             use_physical,
+            allow_ax_press,
         )
     }
 
@@ -817,6 +825,137 @@ fn ensure_background_right_click_safe(
     Ok(())
 }
 
+/// Scoped foreground HID circuit-breaker guard.
+///
+/// Active ONLY when a caller explicitly opts into foreground mode (`app_bg(name, false)`
+/// or `system_dnd=true`). Enforces two real-time circuit breakers:
+/// 1. Focus-Loss Guard: immediately aborts with `[REFUSAL:focus_lost]` if active app changes
+///    (e.g. user switches to WeChat on a secondary display).
+/// 2. User Mouse Intervention Guard: immediately aborts with `[REFUSAL:user_intervention]`
+///    if the user moves their physical mouse away from the expected trajectory, and
+///    automatically restores the original cursor position on clean completion.
+struct ForegroundGuard {
+    target_pid: u32,
+    target_owner: String,
+    saved_cursor: Point,
+    prev_expected: Option<Point>,
+    last_expected: Option<Point>,
+    user_intervened: bool,
+    restore_cursor: bool,
+}
+
+impl ForegroundGuard {
+    fn enter(
+        target_pid: u32,
+        target_wid: u64,
+        bounds: Option<Bounds>,
+        owner: &str,
+        activate_if_needed: bool,
+        restore_cursor: bool,
+    ) -> Result<Self, String> {
+        let saved_cursor = plat::physical_position();
+        if saved_cursor.x <= 4 && saved_cursor.y <= 4 {
+            return Err("Emergency fail-safe triggered: physical cursor at top-left corner (<=4, <=4)".into());
+        }
+        let mut active = plat::active_app();
+        if active.pid != target_pid && activate_if_needed {
+            let _ = plat::activate_window(target_pid, target_wid, bounds);
+            let deadline = Instant::now() + Duration::from_millis(240);
+            while Instant::now() < deadline {
+                active = plat::active_app();
+                if active.pid == target_pid {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+        if active.pid != target_pid {
+            return Err(crate::refusal::refusal_err(
+                crate::refusal::RefusalCode::FocusLost,
+                format!(
+                    "Foreground target \"{owner}\" (pid={target_pid}) does not hold active focus (active app is \"{}\" pid={}); aborted to prevent misdirected input",
+                    active.name, active.pid
+                ),
+                "Bring the target window back to the front or use default background mode",
+            ));
+        }
+        Ok(Self {
+            target_pid,
+            target_owner: owner.to_string(),
+            saved_cursor,
+            prev_expected: None,
+            last_expected: None,
+            user_intervened: false,
+            restore_cursor,
+        })
+    }
+
+    fn check(&mut self) -> Result<(), String> {
+        let active = plat::active_app();
+        if active.pid != self.target_pid {
+            return Err(crate::refusal::refusal_err(
+                crate::refusal::RefusalCode::FocusLost,
+                format!(
+                    "Foreground target \"{}\" (pid={}) lost focus to \"{}\" (pid={}); aborted immediately",
+                    self.target_owner, self.target_pid, active.name, active.pid
+                ),
+                "Keep target window focused during foreground operations or switch to default background mode",
+            ));
+        }
+        let cur = plat::physical_position();
+        if cur.x <= 4 && cur.y <= 4 {
+            self.user_intervened = true;
+            return Err("Emergency fail-safe triggered: physical cursor at top-left corner (<=4, <=4)".into());
+        }
+        if let Some(exp) = self.last_expected {
+            let dist_last = (cur.x - exp.x).abs().max((cur.y - exp.y).abs());
+            let dist_prev = self
+                .prev_expected
+                .map(|p| (cur.x - p.x).abs().max((cur.y - p.y).abs()))
+                .unwrap_or(dist_last);
+            if dist_last.min(dist_prev) > 36 {
+                self.user_intervened = true;
+                return Err(crate::refusal::refusal_err(
+                    crate::refusal::RefusalCode::UserIntervention,
+                    format!(
+                        "User physical mouse movement detected during foreground operation (expected ~({},{}), observed ({},{})); aborted immediately",
+                        exp.x, exp.y, cur.x, cur.y
+                    ),
+                    "Keep physical mouse still during foreground drag/click or use default background mode",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn record_expected(&mut self, gx: f64, gy: f64) {
+        self.prev_expected = self.last_expected;
+        self.last_expected = Some(Point {
+            x: gx.round() as i32,
+            y: gy.round() as i32,
+        });
+    }
+}
+
+impl Drop for ForegroundGuard {
+    fn drop(&mut self) {
+        if self.restore_cursor && !self.user_intervened {
+            thread::sleep(Duration::from_millis(25));
+            let _ = plat::post_move(
+                0,
+                0,
+                None,
+                self.saved_cursor.x as f64,
+                self.saved_cursor.y as f64,
+                false,
+                "left",
+                &[],
+                true,
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // DesktopController
 // ---------------------------------------------------------------------------
@@ -829,6 +968,7 @@ struct DesktopState {
     virtual_cursor: (f64, f64),
     window_cursors: HashMap<u64, (f64, f64)>,
     last_obs_by_key: HashMap<String, RgbaImage>,
+    bound_target: Option<(u32, u64)>,
 }
 
 pub struct DesktopController {
@@ -849,8 +989,18 @@ impl DesktopController {
                 virtual_cursor: ((sw as f64) * 0.5, (sh as f64) * 0.5),
                 window_cursors: HashMap::new(),
                 last_obs_by_key: HashMap::new(),
+                bound_target: None,
             }),
         })
+    }
+
+    fn remember_bound_target(&self, pid: u32, window_id: u64) {
+        if pid == 0 {
+            return;
+        }
+        if let Ok(mut st) = self.state.lock() {
+            st.bound_target = Some((pid, window_id));
+        }
     }
 
     pub fn set_hud(&self, enabled: bool) {
@@ -964,6 +1114,7 @@ impl DesktopController {
         let is_url = trimmed.starts_with("http://") || trimmed.starts_with("https://");
         if background && !is_url {
             if let Some(existing) = self.resolve_app_window(trimmed) {
+                self.remember_bound_target(existing.pid, existing.window_id);
                 if self.hud.is_enabled() {
                     self.hud.focus_app(
                         &existing.owner,
@@ -987,6 +1138,7 @@ impl DesktopController {
             thread::sleep(Duration::from_millis(120));
         }
         if let Some(ref w) = found {
+            self.remember_bound_target(w.pid, w.window_id);
             if self.hud.is_enabled() {
                 self.hud.focus_app(
                     &w.owner,
@@ -1013,6 +1165,7 @@ impl DesktopController {
         };
         thread::sleep(Duration::from_millis(140));
         if let Some(w) = self.resolve_app_window(app_name) {
+            self.remember_bound_target(w.pid, w.window_id);
             if self.hud.is_enabled() {
                 self.hud.focus_app(
                     &w.owner,
@@ -1112,17 +1265,34 @@ impl DesktopController {
                 thread::sleep(Duration::from_millis(120));
             }
         }
-        let info = win.ok_or_else(|| format!("Application window not found: {app_name}"))?;
+        let mut info = win.ok_or_else(|| format!("Application window not found: {app_name}"))?;
+        let foreground = !background;
+        if foreground {
+            if !plat::activate_window(info.pid, info.window_id, Some(info.bounds)) {
+                let _ = plat::activate_app(&info.owner);
+            }
+            thread::sleep(Duration::from_millis(120));
+            if let Some(refreshed) = self.resolve_app_window(&info.window_id.to_string()).or_else(|| self.resolve_app_window(app_name)) {
+                info = refreshed;
+            }
+        }
+        self.remember_bound_target(info.pid, info.window_id);
         if self.hud.is_enabled() {
             self.hud.focus_app(
                 &info.owner,
-                Some(&format!("正在控制 {}", info.owner)),
+                Some(&format!(
+                    "{} {}",
+                    if foreground { "前台受控" } else { "正在控制" },
+                    info.owner
+                )),
                 Some(info.bounds),
                 Some(info.window_id),
                 Some(info.pid),
             );
         }
-        Ok(AppTarget::from_window(Arc::clone(self), app_name.to_string(), info))
+        let mut target = AppTarget::from_window(Arc::clone(self), app_name.to_string(), info);
+        target.foreground = foreground;
+        Ok(target)
     }
 
     pub fn inspect_ui(
@@ -1436,6 +1606,7 @@ impl DesktopController {
             );
         }
 
+        self.remember_bound_target(target.pid, target.window_id);
         let (delivered_via, readback_value, value_verified) = plat::act_at_point(
             target.pid,
             target.window_id,
@@ -1540,16 +1711,28 @@ impl DesktopController {
         wins.into_iter().find(|w| w.bounds.contains(gx, gy))
     }
 
-    fn front_target_ids(&self) -> (u32, u64) {
-        let front = plat::active_app();
+    fn bound_key_target(&self) -> Result<(u32, u64), String> {
+        let bound = self.state.lock().ok().and_then(|s| s.bound_target);
+        let Some((pid, wid)) = bound.filter(|&(p, _)| p > 0) else {
+            return Err(crate::refusal::refusal_err(
+                crate::refusal::RefusalCode::TargetNotFound,
+                "Unbound global keyboard input blocked so shortcuts never leak into your active window",
+                "Bind a target via app(\"...\") or pass 'app' explicitly",
+            ));
+        };
         let wins = self.list_windows(true);
-        if front.pid > 0 {
-            if let Some(w) = wins.iter().find(|w| w.pid == front.pid) {
-                return (front.pid, w.window_id);
-            }
-            return (front.pid, 0);
+        if let Some(exact) = wins.iter().find(|w| w.pid == pid && w.window_id == wid) {
+            return Ok((exact.pid, exact.window_id));
         }
-        wins.first().map(|w| (w.pid, w.window_id)).unwrap_or((0, 0))
+        if let Some(main) = wins.iter().find(|w| w.pid == pid) {
+            self.remember_bound_target(main.pid, main.window_id);
+            return Ok((main.pid, main.window_id));
+        }
+        Err(crate::refusal::refusal_err(
+            crate::refusal::RefusalCode::TargetNotFound,
+            format!("Bound target application (pid={pid}) no longer has a visible window; keyboard input refused to prevent leaking into your active window"),
+            "Re-bind an active target via app(\"...\") or pass 'app' explicitly",
+        ))
     }
 
     pub fn move_to(&self, x: f64, y: f64, duration_sec: f64) -> Result<(), String> {
@@ -1658,7 +1841,7 @@ impl DesktopController {
                 if pid > 0 { Some(pid) } else { None },
             );
         }
-        plat::post_click(pid, wid, x, y, button, clicks, interval_ms, bounds, &[], use_phys)?;
+        plat::post_click(pid, wid, x, y, button, clicks, interval_ms, bounds, &[], use_phys, false)?;
         if let Ok(mut st) = self.state.lock() {
             st.virtual_cursor = (x, y);
         }
@@ -1681,7 +1864,7 @@ impl DesktopController {
         duration_sec: f64,
         button: &str,
     ) -> Result<(), String> {
-        self.drag_to_ex(x, y, duration_sec, button, &[], false)
+        self.drag_to_ex(x, y, duration_sec, button, &[], true)
     }
 
     pub fn drag_to_ex(
@@ -1691,19 +1874,36 @@ impl DesktopController {
         duration_sec: f64,
         button: &str,
         modifiers: &[String],
-        straight: bool,
+        _straight: bool,
     ) -> Result<(), String> {
-        self.check_failsafe()?;
-        let (use_phys, _, _, _) = self.settings();
         let start = self
             .state
             .lock()
             .map(|s| s.virtual_cursor)
             .unwrap_or((x, y));
-        let target_win = self.window_at_point(start.0, start.1).or_else(|| self.window_at_point(x, y));
+        self.drag_between(start.0, start.1, x, y, duration_sec, button, modifiers, 28)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn drag_between(
+        &self,
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        duration_sec: f64,
+        button: &str,
+        modifiers: &[String],
+        hold_end_ms: u64,
+    ) -> Result<(), String> {
+        self.check_failsafe()?;
+        let (use_phys, _, _, _) = self.settings();
+        let start = (x1, y1);
+        let end = (x2, y2);
+        let target_win = self.window_at_point(start.0, start.1).or_else(|| self.window_at_point(end.0, end.1));
         if target_win.is_none() && !use_phys {
             return Err(format!(
-                "No target application window found along drag to ({x:.0}, {y:.0}); specify 'app' so the background virtual cursor never moves the physical mouse."
+                "No target application window found along drag ({x1:.0},{y1:.0}) -> ({x2:.0},{y2:.0}); specify 'app' so the background virtual cursor never moves the physical mouse."
             ));
         }
         let (pid, wid, bounds, owner) = match &target_win {
@@ -1711,37 +1911,191 @@ impl DesktopController {
             None => (0, 0, None, None),
         };
         ensure_background_right_click_safe(pid, owner, button, use_phys)?;
+        self.execute_drag_gesture(
+            start,
+            end,
+            bounds,
+            pid,
+            wid,
+            owner,
+            duration_sec,
+            button,
+            modifiers,
+            hold_end_ms,
+            use_phys,
+            None,
+        )?;
+        if let Ok(mut st) = self.state.lock() {
+            st.virtual_cursor = end;
+        }
+        self.post_action_pause();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_drag_gesture(
+        &self,
+        start: (f64, f64),
+        end: (f64, f64),
+        clamp_bounds: Option<Bounds>,
+        pid: u32,
+        wid: u64,
+        owner: Option<&str>,
+        duration_sec: f64,
+        button: &str,
+        modifiers: &[String],
+        hold_end_ms: u64,
+        use_phys: bool,
+        mut fg_guard: Option<&mut ForegroundGuard>,
+    ) -> Result<(f64, f64), String> {
+        let (sx, sy) = match clamp_bounds {
+            Some(b) => b.clamp_point(start.0, start.1),
+            None => start,
+        };
+        let (ex, ey) = match clamp_bounds {
+            Some(b) => b.clamp_point(end.0, end.1),
+            None => end,
+        };
         let label = if modifiers.is_empty() {
             "拖拽".to_string()
         } else {
             format!("{}+拖拽", modifiers.join("+"))
         };
+        let mut last_pt = (sx, sy);
+
         with_held_keys(pid, wid, modifiers, use_phys, || {
-            plat::post_mouse_down_up(pid, wid, bounds, start.0, start.1, button, true, modifiers, use_phys)?;
-            let res = self.glide_between(
-                start,
-                (x, y),
-                bounds,
+            self.check_failsafe()?;
+            if let Some(g) = fg_guard.as_deref_mut() {
+                g.check()?;
+            }
+            if self.hud.is_enabled() {
+                self.hud.cursor(
+                    sx,
+                    sy,
+                    false,
+                    owner,
+                    Some(&label),
+                    clamp_bounds,
+                    if wid > 0 { Some(wid) } else { None },
+                    if pid > 0 { Some(pid) } else { None },
+                );
+            }
+            plat::post_move(pid, wid, clamp_bounds, sx, sy, false, button, modifiers, use_phys)?;
+            thread::sleep(Duration::from_millis(if use_phys { 18 } else { 6 }));
+            if let Some(g) = fg_guard.as_deref_mut() {
+                g.record_expected(sx, sy);
+                g.check()?;
+            }
+
+            plat::post_mouse_down_up(pid, wid, clamp_bounds, sx, sy, button, true, modifiers, use_phys)?;
+            thread::sleep(Duration::from_millis(if use_phys { 24 } else { 12 }));
+
+            let drag_res: Result<(), String> = (|| {
+                let dx = ex - sx;
+                let dy = ey - sy;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist >= 1.0 {
+                    let (ux, uy) = (dx / dist, dy / dist);
+                    let mut waypoints: Vec<(f64, f64, bool)> = Vec::new();
+                    let mut start_off = 0.0f64;
+                    if dist >= 8.0 {
+                        waypoints.push((sx + ux * 4.0, sy + uy * 4.0, false));
+                        start_off = 4.0;
+                    }
+                    if dist >= 14.0 {
+                        waypoints.push((sx + ux * 10.0, sy + uy * 10.0, true));
+                        start_off = 10.0;
+                    }
+                    let rem = (dist - start_off).max(0.0);
+                    let steps = ((rem / 10.0).round() as usize).clamp(4, 48);
+                    for i in 1..=steps {
+                        let frac = (i as f64) / (steps as f64);
+                        let d = start_off + rem * frac;
+                        waypoints.push((sx + ux * d, sy + uy * d, false));
+                    }
+                    // Ensure exact final endpoint
+                    if let Some(last) = waypoints.last_mut() {
+                        last.0 = ex;
+                        last.1 = ey;
+                    }
+
+                    let dur = duration_sec.clamp(0.06, 2.5);
+                    let sleep_ms = ((dur * 1000.0) / (waypoints.len().max(1) as f64))
+                        .round()
+                        .clamp(4.0, 22.0) as u64;
+
+                    for (idx, &(raw_x, raw_y, is_thresh)) in waypoints.iter().enumerate() {
+                        if idx % 3 == 0 || use_phys {
+                            self.check_failsafe()?;
+                            if let Some(g) = fg_guard.as_deref_mut() {
+                                g.check()?;
+                            }
+                        }
+                        let (px, py) = match clamp_bounds {
+                            Some(b) => b.clamp_point(raw_x, raw_y),
+                            None => (raw_x, raw_y),
+                        };
+                        if self.hud.is_enabled() {
+                            self.hud.cursor(
+                                px,
+                                py,
+                                true,
+                                owner,
+                                Some(&label),
+                                clamp_bounds,
+                                if wid > 0 { Some(wid) } else { None },
+                                if pid > 0 { Some(pid) } else { None },
+                            );
+                        }
+                        plat::post_move(pid, wid, clamp_bounds, px, py, true, button, modifiers, use_phys)?;
+                        last_pt = (px, py);
+                        if let Some(g) = fg_guard.as_deref_mut() {
+                            g.record_expected(px, py);
+                        }
+                        if is_thresh && use_phys {
+                            // Give CoreDrag / NSDraggingSession / QDrag time to spin up drag loop cleanly.
+                            thread::sleep(Duration::from_millis(28));
+                        } else if idx + 1 < waypoints.len() {
+                            thread::sleep(Duration::from_millis(sleep_ms));
+                        }
+                    }
+                }
+                // Explicit exact-endpoint drag event + magnetic snap settle dwell before release
+                plat::post_move(pid, wid, clamp_bounds, ex, ey, true, button, modifiers, use_phys)?;
+                last_pt = (ex, ey);
+                if let Some(g) = fg_guard.as_deref_mut() {
+                    g.record_expected(ex, ey);
+                }
+                let settle_ms = if use_phys {
+                    hold_end_ms.max(35).clamp(0, 1000)
+                } else {
+                    hold_end_ms.clamp(0, 1000)
+                };
+                if settle_ms > 0 {
+                    thread::sleep(Duration::from_millis(settle_ms));
+                }
+                if let Some(g) = fg_guard.as_deref_mut() {
+                    g.check()?;
+                }
+                Ok(())
+            })();
+
+            // Always release mouse button cleanly even if a circuit breaker fired mid-drag.
+            let _ = plat::post_mouse_down_up(
                 pid,
                 wid,
-                owner,
-                true,
+                clamp_bounds,
+                last_pt.0,
+                last_pt.1,
                 button,
-                duration_sec.max(0.18),
-                true,
-                straight,
+                false,
                 modifiers,
                 use_phys,
-                Some(&label),
             );
-            let _ = plat::post_mouse_down_up(pid, wid, bounds, x, y, button, false, modifiers, use_phys);
-            res
+            drag_res
         })?;
-        if let Ok(mut st) = self.state.lock() {
-            st.virtual_cursor = (x, y);
-        }
-        self.post_action_pause();
-        Ok(())
+
+        Ok(last_pt)
     }
 
     pub fn draw_strokes(
@@ -1857,7 +2211,7 @@ impl DesktopController {
                             if pid > 0 { Some(pid) } else { None },
                         );
                     }
-                    plat::post_click(pid, wid, p0.0, p0.1, button, 1, 50, clamp_bounds, modifiers, use_phys)?;
+                    plat::post_click(pid, wid, p0.0, p0.1, button, 1, 50, clamp_bounds, modifiers, use_phys, false)?;
                     total_samples += 1;
                     continue;
                 }
@@ -2032,20 +2386,20 @@ impl DesktopController {
     pub fn key_down(&self, key: &str) -> Result<(), String> {
         self.check_failsafe()?;
         let (use_phys, _, _, _) = self.settings();
-        let (pid, wid) = self.front_target_ids();
+        let (pid, wid) = self.bound_key_target()?;
         plat::post_key_hold(pid, wid, key, true, use_phys)
     }
 
     pub fn key_up(&self, key: &str) -> Result<(), String> {
         let (use_phys, _, _, _) = self.settings();
-        let (pid, wid) = self.front_target_ids();
+        let (pid, wid) = self.bound_key_target()?;
         plat::post_key_hold(pid, wid, key, false, use_phys)
     }
 
     pub fn write(&self, text: &str, interval_ms: u64) -> Result<(), String> {
         self.check_failsafe()?;
         let (use_phys, _, _, _) = self.settings();
-        let (pid, wid) = self.front_target_ids();
+        let (pid, wid) = self.bound_key_target()?;
         plat::post_write_text(pid, wid, text, interval_ms, None, use_phys)?;
         self.post_action_pause();
         Ok(())
@@ -2054,7 +2408,7 @@ impl DesktopController {
     pub fn paste_text(&self, text: &str) -> Result<(), String> {
         self.check_failsafe()?;
         let (use_phys, _, _, _) = self.settings();
-        let (pid, wid) = self.front_target_ids();
+        let (pid, wid) = self.bound_key_target()?;
         plat::post_paste_text(pid, wid, text, None, use_phys)?;
         self.post_action_pause();
         Ok(())
@@ -2063,7 +2417,7 @@ impl DesktopController {
     pub fn press(&self, key: &str, presses: u32, interval_ms: u64) -> Result<(), String> {
         self.check_failsafe()?;
         let (use_phys, _, _, _) = self.settings();
-        let (pid, wid) = self.front_target_ids();
+        let (pid, wid) = self.bound_key_target()?;
         plat::post_key_press(pid, wid, key, presses, interval_ms, use_phys)?;
         self.post_action_pause();
         Ok(())
@@ -2072,7 +2426,7 @@ impl DesktopController {
     pub fn hotkey(&self, keys: &[String]) -> Result<(), String> {
         self.check_failsafe()?;
         let (use_phys, _, _, _) = self.settings();
-        let (pid, wid) = self.front_target_ids();
+        let (pid, wid) = self.bound_key_target()?;
         plat::post_hotkey(pid, wid, keys, use_phys)?;
         self.post_action_pause();
         Ok(())
@@ -2108,6 +2462,9 @@ impl DesktopController {
         let dx = ex - sx;
         let dy = ey - sy;
         let dist = (dx * dx + dy * dy).sqrt();
+        // All drags must move strictly straight so timeline tracks / trim handles never drift off-axis.
+        let eff_straight = straight || dragging;
+        let send_bg_hover = !dragging && !use_phys && pid > 0 && duration_sec >= 0.04;
 
         if !smooth || dist < 5.0 {
             if self.hud.is_enabled() {
@@ -2122,14 +2479,14 @@ impl DesktopController {
                     if pid > 0 { Some(pid) } else { None },
                 );
             }
-            if dragging || use_phys {
+            if dragging || use_phys || send_bg_hover {
                 plat::post_move(pid, window_id, clamp_bounds, ex, ey, dragging, button, modifiers, use_phys)?;
             }
             return Ok(());
         }
 
         let dur = duration_sec.clamp(0.015, 1.5);
-        let steps = if straight {
+        let steps = if eff_straight {
             ((dist / 12.0).round() as usize).clamp(3, 48)
         } else if !dragging && dur <= 0.05 {
             3
@@ -2138,13 +2495,14 @@ impl DesktopController {
         };
         let sleep_ms = ((dur * 1000.0) / (steps as f64)).round().clamp(4.0, 20.0) as u64;
 
-        let arc_mag = if straight { 0.0 } else { (dist * 0.045).min(18.0) };
+        let arc_mag = if eff_straight { 0.0 } else { (dist * 0.045).min(18.0) };
         let (nx, ny) = (-dy / dist, dx / dist);
+        let mid_step = steps / 2;
 
         for i in 1..=steps {
             let t = (i as f64) / (steps as f64);
-            let ease = if straight { t } else { t * t * (3.0 - 2.0 * t) };
-            let arc = if straight {
+            let ease = if eff_straight { t } else { t * t * (3.0 - 2.0 * t) };
+            let arc = if eff_straight {
                 0.0
             } else {
                 (std::f64::consts::PI * t).sin() * arc_mag
@@ -2167,7 +2525,8 @@ impl DesktopController {
                     if pid > 0 { Some(pid) } else { None },
                 );
             }
-            if dragging || use_phys {
+            let emit_hover_step = send_bg_hover && (i == steps || (dist > 40.0 && i == mid_step));
+            if dragging || use_phys || emit_hover_step {
                 plat::post_move(pid, window_id, clamp_bounds, px, py, dragging, button, modifiers, use_phys)?;
             }
             if i < steps {
@@ -2193,6 +2552,7 @@ pub struct AppTarget {
     pub bounds: Bounds,
     pub z_index: i32,
     pub occluded: bool,
+    pub foreground: bool,
     pub last_shot_size: Option<(u32, u32)>,
     pub last_elements: Vec<UiElement>,
     pub last_obs_image: Option<RgbaImage>,
@@ -2211,10 +2571,47 @@ impl AppTarget {
             bounds: info.bounds,
             z_index: info.z_index,
             occluded: info.occluded,
+            foreground: false,
             last_shot_size: None,
             last_elements: Vec::new(),
             last_obs_image: None,
             last_refresh_at: Some(Instant::now()),
+        }
+    }
+
+    pub fn set_foreground(&mut self, enabled: bool) -> Result<(), String> {
+        if enabled {
+            let _ = self.activate()?;
+            self.foreground = true;
+        } else {
+            self.foreground = false;
+        }
+        Ok(())
+    }
+
+    fn effective_use_phys(&self, force_dnd: bool) -> bool {
+        let (global_phys, _, _, _) = self.desktop.settings();
+        global_phys || self.foreground || force_dnd
+    }
+
+    fn enter_fg_guard(
+        &self,
+        force_dnd: bool,
+        restore_cursor: bool,
+    ) -> Result<Option<ForegroundGuard>, String> {
+        if self.foreground || force_dnd {
+            let activate_if_needed = force_dnd && !self.foreground;
+            let guard = ForegroundGuard::enter(
+                self.pid,
+                self.window_id,
+                Some(self.bounds),
+                &self.owner,
+                activate_if_needed,
+                restore_cursor,
+            )?;
+            Ok(Some(guard))
+        } else {
+            Ok(None)
         }
     }
 
@@ -2602,6 +2999,7 @@ impl AppTarget {
             .cloned()
             .unwrap_or_else(|| hits[0].clone());
         let label = format!("点击「{}」", chosen.matched);
+        let allow_ax = !chosen.source.starts_with("ocr");
         self.click_internal(
             chosen.center.x as f64,
             chosen.center.y as f64,
@@ -2609,6 +3007,7 @@ impl AppTarget {
             clicks,
             70,
             Some(&label),
+            allow_ax,
         )?;
         Ok(chosen)
     }
@@ -2730,6 +3129,7 @@ impl AppTarget {
             clicks,
             70,
             Some(&label),
+            true,
         )?;
         Ok(el)
     }
@@ -2832,6 +3232,7 @@ impl AppTarget {
             clicks,
             70,
             Some("点击图标"),
+            false,
         )?;
         Ok(first)
     }
@@ -2879,7 +3280,9 @@ impl AppTarget {
     pub fn move_to(&mut self, lx: f64, ly: f64, duration_sec: f64) -> Result<(), String> {
         self.desktop.check_failsafe()?;
         let _ = self.refresh();
-        let (use_phys, smooth, _, _) = self.desktop.settings();
+        let (_, smooth, _, _) = self.desktop.settings();
+        let use_phys = self.effective_use_phys(false);
+        let _fg_guard = self.enter_fg_guard(false, false)?;
         let start = self.current_cursor_in_window();
         let end = self.local_to_screen(lx, ly);
         self.desktop.glide_between(
@@ -2891,7 +3294,7 @@ impl AppTarget {
             Some(&self.owner),
             false,
             "left",
-            duration_sec,
+            duration_sec.max(0.04),
             smooth,
             false,
             &[],
@@ -2902,6 +3305,7 @@ impl AppTarget {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn click_internal(
         &mut self,
         lx: f64,
@@ -2910,11 +3314,14 @@ impl AppTarget {
         clicks: u32,
         interval_ms: u64,
         action_label: Option<&str>,
+        allow_ax_press: bool,
     ) -> Result<(), String> {
         self.desktop.check_failsafe()?;
         let _ = self.refresh();
-        let (use_phys, smooth, _, _) = self.desktop.settings();
+        let (_, smooth, _, _) = self.desktop.settings();
+        let use_phys = self.effective_use_phys(false);
         ensure_background_right_click_safe(self.pid, Some(&self.owner), button, use_phys)?;
+        let mut fg_guard = self.enter_fg_guard(false, true)?;
         let start = self.current_cursor_in_window();
         let (gx, gy) = self.local_to_screen(lx, ly);
         let act_default = if clicks >= 2 {
@@ -2925,22 +3332,46 @@ impl AppTarget {
             "点击"
         };
         let label = action_label.unwrap_or(act_default);
-        self.desktop.glide_between(
-            start,
-            (gx, gy),
-            Some(self.bounds),
-            self.pid,
-            self.window_id,
-            Some(&self.owner),
-            false,
-            button,
-            if use_phys { 0.14 } else { 0.03 },
-            smooth,
-            false,
-            &[],
-            use_phys,
-            Some(label),
-        )?;
+        if use_phys {
+            if let Some(g) = fg_guard.as_mut() {
+                g.check()?;
+            }
+            if self.desktop.hud.is_enabled() {
+                self.desktop.hud.cursor(
+                    gx,
+                    gy,
+                    false,
+                    Some(&self.owner),
+                    Some(label),
+                    Some(self.bounds),
+                    Some(self.window_id),
+                    Some(self.pid),
+                );
+            }
+            plat::post_move(self.pid, self.window_id, Some(self.bounds), gx, gy, false, button, &[], true)?;
+            thread::sleep(Duration::from_millis(16));
+            if let Some(g) = fg_guard.as_mut() {
+                g.record_expected(gx, gy);
+                g.check()?;
+            }
+        } else {
+            self.desktop.glide_between(
+                start,
+                (gx, gy),
+                Some(self.bounds),
+                self.pid,
+                self.window_id,
+                Some(&self.owner),
+                false,
+                button,
+                0.03,
+                smooth,
+                false,
+                &[],
+                false,
+                Some(label),
+            )?;
+        }
         if self.desktop.hud.is_enabled() {
             self.desktop.hud.click(
                 gx,
@@ -2965,6 +3396,7 @@ impl AppTarget {
             Some(self.bounds),
             &[],
             use_phys,
+            allow_ax_press,
         )?;
         self.save_cursor_in_window(gx, gy);
         self.desktop.post_action_pause();
@@ -2979,15 +3411,15 @@ impl AppTarget {
         clicks: u32,
         interval_ms: u64,
     ) -> Result<(), String> {
-        self.click_internal(lx, ly, button, clicks, interval_ms, None)
+        self.click_internal(lx, ly, button, clicks, interval_ms, None, false)
     }
 
     pub fn double_click(&mut self, lx: f64, ly: f64) -> Result<(), String> {
-        self.click_internal(lx, ly, "left", 2, 70, Some("双击"))
+        self.click_internal(lx, ly, "left", 2, 70, Some("双击"), false)
     }
 
     pub fn right_click(&mut self, lx: f64, ly: f64) -> Result<(), String> {
-        self.click_internal(lx, ly, "right", 1, 70, Some("右键"))
+        self.click_internal(lx, ly, "right", 1, 70, Some("右键"), false)
     }
 
     pub fn drag_to(
@@ -2997,7 +3429,7 @@ impl AppTarget {
         duration_sec: f64,
         button: &str,
     ) -> Result<(), String> {
-        self.drag_to_ex(lx, ly, duration_sec, button, &[], false)
+        self.drag_to_ex(lx, ly, duration_sec, button, &[], true)
     }
 
     pub fn drag_to_ex(
@@ -3007,61 +3439,83 @@ impl AppTarget {
         duration_sec: f64,
         button: &str,
         modifiers: &[String],
-        straight: bool,
+        _straight: bool,
+    ) -> Result<(), String> {
+        self.drag_to_with_opts(lx, ly, duration_sec, button, modifiers, 28, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn drag_to_with_opts(
+        &mut self,
+        lx: f64,
+        ly: f64,
+        duration_sec: f64,
+        button: &str,
+        modifiers: &[String],
+        hold_end_ms: u64,
+        system_dnd: bool,
     ) -> Result<(), String> {
         self.desktop.check_failsafe()?;
         let _ = self.refresh();
-        let (use_phys, _, _, _) = self.desktop.settings();
+        let use_phys = self.effective_use_phys(system_dnd);
         ensure_background_right_click_safe(self.pid, Some(&self.owner), button, use_phys)?;
+        let mut fg_guard = self.enter_fg_guard(system_dnd, true)?;
         let start = self.current_cursor_in_window();
         let end = self.local_to_screen(lx, ly);
-        let label = if modifiers.is_empty() {
-            "拖拽".to_string()
-        } else {
-            format!("{}+拖拽", modifiers.join("+"))
-        };
-        with_held_keys(self.pid, self.window_id, modifiers, use_phys, || {
-            plat::post_mouse_down_up(
-                self.pid,
-                self.window_id,
-                Some(self.bounds),
-                start.0,
-                start.1,
-                button,
-                true,
-                modifiers,
-                use_phys,
-            )?;
-            let res = self.desktop.glide_between(
-                start,
-                end,
-                Some(self.bounds),
-                self.pid,
-                self.window_id,
-                Some(&self.owner),
-                true,
-                button,
-                duration_sec.max(0.18),
-                true,
-                straight,
-                modifiers,
-                use_phys,
-                Some(&label),
-            );
-            let _ = plat::post_mouse_down_up(
-                self.pid,
-                self.window_id,
-                Some(self.bounds),
-                end.0,
-                end.1,
-                button,
-                false,
-                modifiers,
-                use_phys,
-            );
-            res
-        })?;
-        self.save_cursor_in_window(end.0, end.1);
+        let final_pt = self.desktop.execute_drag_gesture(
+            start,
+            end,
+            Some(self.bounds),
+            self.pid,
+            self.window_id,
+            Some(&self.owner),
+            duration_sec.max(0.14),
+            button,
+            modifiers,
+            hold_end_ms,
+            use_phys,
+            fg_guard.as_mut(),
+        )?;
+        self.save_cursor_in_window(final_pt.0, final_pt.1);
+        self.desktop.post_action_pause();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn drag(
+        &mut self,
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        duration_sec: f64,
+        button: &str,
+        modifiers: &[String],
+        hold_end_ms: u64,
+        system_dnd: bool,
+    ) -> Result<(), String> {
+        self.desktop.check_failsafe()?;
+        let _ = self.refresh();
+        let use_phys = self.effective_use_phys(system_dnd);
+        ensure_background_right_click_safe(self.pid, Some(&self.owner), button, use_phys)?;
+        let mut fg_guard = self.enter_fg_guard(system_dnd, true)?;
+        let start = self.local_to_screen(x1, y1);
+        let end = self.local_to_screen(x2, y2);
+        let final_pt = self.desktop.execute_drag_gesture(
+            start,
+            end,
+            Some(self.bounds),
+            self.pid,
+            self.window_id,
+            Some(&self.owner),
+            duration_sec.max(0.14),
+            button,
+            modifiers,
+            hold_end_ms,
+            use_phys,
+            fg_guard.as_mut(),
+        )?;
+        self.save_cursor_in_window(final_pt.0, final_pt.1);
         self.desktop.post_action_pause();
         Ok(())
     }
@@ -3152,11 +3606,16 @@ impl AppTarget {
     ) -> Result<(), String> {
         self.desktop.check_failsafe()?;
         let _ = self.refresh();
-        let (use_phys, _, _, _) = self.desktop.settings();
+        let use_phys = self.effective_use_phys(false);
+        let _fg_guard = self.enter_fg_guard(false, true)?;
         let (gx, gy) = match (lx, ly) {
             (Some(x), Some(y)) => self.local_to_screen(x, y),
             _ => self.current_cursor_in_window(),
         };
+        if use_phys {
+            plat::post_move(self.pid, self.window_id, Some(self.bounds), gx, gy, false, "left", &[], true)?;
+            thread::sleep(Duration::from_millis(12));
+        }
         if self.desktop.hud.is_enabled() {
             let act = if modifiers.is_empty() {
                 format!("滚动 {clicks}")
@@ -3191,20 +3650,22 @@ impl AppTarget {
     pub fn key_down(&mut self, key: &str) -> Result<(), String> {
         self.desktop.check_failsafe()?;
         let _ = self.refresh();
-        let (use_phys, _, _, _) = self.desktop.settings();
+        let use_phys = self.effective_use_phys(false);
+        let _fg_guard = self.enter_fg_guard(false, false)?;
         plat::post_key_hold(self.pid, self.window_id, key, true, use_phys)
     }
 
     pub fn key_up(&mut self, key: &str) -> Result<(), String> {
         let _ = self.refresh();
-        let (use_phys, _, _, _) = self.desktop.settings();
+        let use_phys = self.effective_use_phys(false);
         plat::post_key_hold(self.pid, self.window_id, key, false, use_phys)
     }
 
     pub fn write(&mut self, text: &str, interval_ms: u64) -> Result<(), String> {
         self.desktop.check_failsafe()?;
         let _ = self.refresh();
-        let (use_phys, _, _, _) = self.desktop.settings();
+        let use_phys = self.effective_use_phys(false);
+        let _fg_guard = self.enter_fg_guard(false, false)?;
         if self.desktop.hud.is_enabled() {
             let preview: String = text.chars().take(16).collect();
             self.desktop.hud.action(
@@ -3230,7 +3691,8 @@ impl AppTarget {
     pub fn paste_text(&mut self, text: &str) -> Result<(), String> {
         self.desktop.check_failsafe()?;
         let _ = self.refresh();
-        let (use_phys, _, _, _) = self.desktop.settings();
+        let use_phys = self.effective_use_phys(false);
+        let _fg_guard = self.enter_fg_guard(false, false)?;
         if self.desktop.hud.is_enabled() {
             let preview: String = text.chars().take(16).collect();
             self.desktop.hud.action(
@@ -3249,7 +3711,8 @@ impl AppTarget {
     pub fn press(&mut self, key: &str, presses: u32, interval_ms: u64) -> Result<(), String> {
         self.desktop.check_failsafe()?;
         let _ = self.refresh();
-        let (use_phys, _, _, _) = self.desktop.settings();
+        let use_phys = self.effective_use_phys(false);
+        let _fg_guard = self.enter_fg_guard(false, false)?;
         if self.desktop.hud.is_enabled() {
             self.desktop.hud.action(
                 &format!("按键 {key}"),
@@ -3267,7 +3730,8 @@ impl AppTarget {
     pub fn hotkey(&mut self, keys: &[String]) -> Result<(), String> {
         self.desktop.check_failsafe()?;
         let _ = self.refresh();
-        let (use_phys, _, _, _) = self.desktop.settings();
+        let use_phys = self.effective_use_phys(false);
+        let _fg_guard = self.enter_fg_guard(false, false)?;
         if self.desktop.hud.is_enabled() {
             self.desktop.hud.action(
                 &format!("快捷键 {}", keys.join("+")),

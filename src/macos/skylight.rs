@@ -19,7 +19,7 @@ type PostEventRecordToFn = unsafe extern "C" fn(*const c_void, *const u8) -> i32
 type ConnectionIdFn = unsafe extern "C" fn() -> u32;
 type GetWindowOwnerFn = unsafe extern "C" fn(u32, u32, *mut u32) -> i32;
 type GetConnectionPsnFn = unsafe extern "C" fn(u32, *mut c_void) -> i32;
-type GetProcessForPidFn = unsafe extern "C" fn(libc::pid_t, *mut c_void) -> i32;
+type SetFrontProcessWithOptionsFn = unsafe extern "C" fn(*const c_void, u32, u32) -> i32;
 
 type GetClassFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
 type ObjectGetClassFn = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
@@ -88,9 +88,11 @@ fn sls_get_connection_psn_fn() -> Option<GetConnectionPsnFn> {
     *SYM.get_or_init(|| find_sym(b"SLSGetConnectionPSN\0").map(|p| unsafe { as_fn(p) }))
 }
 
-fn get_process_for_pid_fn() -> Option<GetProcessForPidFn> {
-    static SYM: OnceLock<Option<GetProcessForPidFn>> = OnceLock::new();
-    *SYM.get_or_init(|| find_sym(b"GetProcessForPID\0").map(|p| unsafe { as_fn(p) }))
+fn slps_set_front_process_fn() -> Option<SetFrontProcessWithOptionsFn> {
+    static SYM: OnceLock<Option<SetFrontProcessWithOptionsFn>> = OnceLock::new();
+    *SYM.get_or_init(|| {
+        find_sym(b"_SLPSSetFrontProcessWithOptions\0").map(|p| unsafe { as_fn(p) })
+    })
 }
 
 fn objc_get_class(name: &CStr) -> *mut c_void {
@@ -183,7 +185,7 @@ pub unsafe fn post_event_to_pid(pid: u32, event_ptr: *mut c_void, is_keyboard: b
     CGEventPostToPid(pid as i32, event_ptr);
 }
 
-fn get_process_psn_for_window(wid: u32, pid: u32, psn_out: &mut [u8; 8]) -> bool {
+fn get_process_psn_for_window(wid: u32, _pid: u32, psn_out: &mut [u8; 8]) -> bool {
     if wid > 0 {
         if let (Some(main_cid), Some(get_owner), Some(get_psn)) = (
             cgs_main_connection_id_fn(),
@@ -200,11 +202,6 @@ fn get_process_psn_for_window(wid: u32, pid: u32, psn_out: &mut [u8; 8]) -> bool
                     return true;
                 }
             }
-        }
-    }
-    if let Some(get_psn) = get_process_for_pid_fn() {
-        unsafe {
-            return get_psn(pid as libc::pid_t, psn_out.as_mut_ptr() as *mut c_void) == 0;
         }
     }
     false
@@ -261,6 +258,49 @@ pub fn prime_window_key_without_raise(
     ok &= send(&make_key_window_record(target_wid, 0x01));
     ok &= send(&make_key_window_record(target_wid, 0x02));
     ok
+}
+
+/// Lightweight zero-click, zero-raise key-window prime for background mouse/hover delivery.
+/// Sends only the AppKitDefined focus record (never 0x01/0x02 mouse-down/up at (0,0)).
+pub fn prime_window_key_fast(pid: u32, target_wid: u32) -> bool {
+    if pid == 0 || target_wid == 0 || WS_CONN_INVALID.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Some(post) = sl_post_event_record_to_fn() else {
+        return false;
+    };
+    let mut psn = [0u8; 8];
+    if !get_process_psn_for_window(target_wid, pid, &mut psn) {
+        return false;
+    }
+    let rec = focus_record(target_wid, 0x01);
+    let status = unsafe { post(psn.as_ptr() as *const c_void, rec.as_ptr()) };
+    if status == WINDOWSERVER_INVALID_CONNECTION {
+        WS_CONN_INVALID.store(true, Ordering::Relaxed);
+    }
+    status == 0
+}
+
+/// Explicitly bring `(pid, target_wid)` to the OS foreground on macOS 14/15/26+ where
+/// `NSApplicationActivateIgnoringOtherApps` has no effect for background daemons.
+/// Must ONLY be called by explicit foreground activation (`activate_pid_window`).
+pub fn set_front_process_window(pid: u32, target_wid: u32) -> bool {
+    if pid == 0 || target_wid == 0 || WS_CONN_INVALID.load(Ordering::Relaxed) {
+        return false;
+    }
+    let Some(set_front) = slps_set_front_process_fn() else {
+        return false;
+    };
+    let mut psn = [0u8; 8];
+    if !get_process_psn_for_window(target_wid, pid, &mut psn) {
+        return false;
+    }
+    // kCPSUserGenerated = 0x200
+    let status = unsafe { set_front(psn.as_ptr() as *const c_void, target_wid, 0x200) };
+    if status == WINDOWSERVER_INVALID_CONNECTION {
+        WS_CONN_INVALID.store(true, Ordering::Relaxed);
+    }
+    status == 0
 }
 
 #[allow(dead_code)]

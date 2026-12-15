@@ -7,7 +7,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use image::RgbaImage;
 use objc::runtime::Object;
@@ -126,11 +127,23 @@ pub fn screenshot_window(window_id: u64) -> Result<RgbaImage, String> {
 pub fn active_app() -> ActiveApp {
     let _pool = AutoReleasePool::new();
     unsafe {
-        let ws: *mut Object = msg_send![class!(NSWorkspace), sharedWorkspace];
-        if ws.is_null() {
-            return ActiveApp::default();
+        // Pump CFRunLoop briefly so NSWorkspace processes live activation notifications
+        // even inside long-running stdin/stdout MCP daemon processes without an NSRunLoop.
+        ax::CFRunLoopRunInMode(ax::kCFRunLoopDefaultMode, 0.002, false);
+
+        let mut app: *mut Object = ptr::null_mut();
+        if let Some(ax_pid) = ax::ax_focused_app_pid() {
+            app = msg_send![
+                class!(NSRunningApplication),
+                runningApplicationWithProcessIdentifier: ax_pid as i32
+            ];
         }
-        let app: *mut Object = msg_send![ws, frontmostApplication];
+        if app.is_null() {
+            let ws: *mut Object = msg_send![class!(NSWorkspace), sharedWorkspace];
+            if !ws.is_null() {
+                app = msg_send![ws, frontmostApplication];
+            }
+        }
         if app.is_null() {
             return ActiveApp::default();
         }
@@ -214,6 +227,46 @@ fn collect_app_bundles(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec
     }
 }
 
+static BUNDLE_INDEX_CACHE: OnceLock<Mutex<Option<(Instant, Vec<(PathBuf, Vec<String>)>)>>> =
+    OnceLock::new();
+
+fn cached_installed_app_bundles() -> Vec<(PathBuf, Vec<String>)> {
+    let lock = BUNDLE_INDEX_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < Duration::from_secs(60) {
+                return cached.clone();
+            }
+        }
+    }
+    let mut roots = vec![
+        PathBuf::from("/Applications"),
+        PathBuf::from("/System/Applications"),
+        PathBuf::from("/System/Applications/Utilities"),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        roots.push(PathBuf::from(home).join("Applications"));
+    }
+    let mut bundles = Vec::new();
+    for r in roots {
+        collect_app_bundles(&r, 0, 3, &mut bundles);
+    }
+    let indexed: Vec<(PathBuf, Vec<String>)> = bundles
+        .into_iter()
+        .map(|b| {
+            let names_l = bundle_names_for_app(&b)
+                .into_iter()
+                .map(|n| n.to_lowercase())
+                .collect();
+            (b, names_l)
+        })
+        .collect();
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((Instant::now(), indexed.clone()));
+    }
+    indexed
+}
+
 /// Resolve an application query (Chinese display name, English name, alias, bundle ID, or path)
 /// to an installed `.app` bundle path, including apps inside subfolders like `/Applications/设计/`.
 pub fn resolve_installed_app_bundle(query: &str) -> Option<PathBuf> {
@@ -291,24 +344,11 @@ pub fn resolve_installed_app_bundle(query: &str) -> Option<PathBuf> {
         }
     }
 
-    // Fast path 2: Direct recursive walk of /Applications, /System/Applications, ~/Applications (works even if Spotlight is off)
-    let mut roots = vec![
-        PathBuf::from("/Applications"),
-        PathBuf::from("/System/Applications"),
-        PathBuf::from("/System/Applications/Utilities"),
-    ];
-    if let Ok(home) = std::env::var("HOME") {
-        roots.push(PathBuf::from(home).join("Applications"));
-    }
-    let mut bundles = Vec::new();
-    for r in roots {
-        collect_app_bundles(&r, 0, 3, &mut bundles);
-    }
+    // Fast path 2: Cached recursive walk of /Applications, /System/Applications, ~/Applications (works even if Spotlight is off)
+    let bundles = cached_installed_app_bundles();
 
     let mut best: Option<(i32, PathBuf)> = None;
-    for b in bundles {
-        let names = bundle_names_for_app(&b);
-        let names_l: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
+    for (b, names_l) in bundles {
         let mut score = 0;
         if names_l.iter().any(|n| aliases_lower.contains(n)) {
             score = 100;
