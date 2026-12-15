@@ -113,7 +113,7 @@ pub fn execute_batch(
                 let win = ctrl.open_app(name, bg, wait)?;
                 if let Some(w) = win {
                     let mut target = AppTarget::from_window(Arc::clone(ctrl), name.to_string(), w.clone());
-                    target.foreground = !bg;
+                    target.foreground = !bg && crate::controller::physical_mouse_allowed_by_env();
                     app_cache.insert(name.to_string(), target);
                     logs.push(format!("[#{idx}] open_app({name}, bg={bg}) -> wid={}", w.window_id));
                 } else {
@@ -325,18 +325,18 @@ pub fn execute_batch(
                     logs.push(format!("[#{idx}] {action}({x}, {y})"));
                 }
             }
-            "move_to" => {
+            "move_to" | "hover" => {
                 let x = val_f64(step, "x", 0.0);
                 let y = val_f64(step, "y", 0.0);
-                let dur = val_f64(step, "duration", 0.18);
+                let dur = val_f64(step, "duration", if action == "hover" { 0.04 } else { 0.18 });
                 if let Some(name) = step_app {
                     let mut target = get_or_open_target(name, &mut app_cache, false, true)?;
                     target.move_to(x, y, dur)?;
                     app_cache.insert(name.to_string(), target);
-                    logs.push(format!("[#{idx}] move_to({name}, {x}, {y})"));
+                    logs.push(format!("[#{idx}] {action}({name}, {x}, {y})"));
                 } else {
                     ctrl.move_to(x, y, dur)?;
-                    logs.push(format!("[#{idx}] move_to({x}, {y})"));
+                    logs.push(format!("[#{idx}] {action}({x}, {y})"));
                 }
             }
             "drag_to" => {
@@ -864,6 +864,12 @@ fn build_rhai_engine(ctrl: Arc<DesktopController>, cap: Arc<Mutex<CaptureBuf>>) 
     }
     {
         let d = Arc::clone(&ctrl);
+        engine.register_fn("hover", move |x: Dynamic, y: Dynamic| -> Result<(), Box<EvalAltResult>> {
+            d.hover(dyn_to_f64(x)?, dyn_to_f64(y)?).map_err(err_box)
+        });
+    }
+    {
+        let d = Arc::clone(&ctrl);
         engine.register_fn("drag_to", move |x: Dynamic, y: Dynamic| -> Result<(), Box<EvalAltResult>> {
             d.drag_to(dyn_to_f64(x)?, dyn_to_f64(y)?, 0.22, "left").map_err(err_box)
         });
@@ -1033,6 +1039,10 @@ fn build_rhai_engine(ctrl: Arc<DesktopController>, cap: Arc<Mutex<CaptureBuf>>) 
     engine.register_fn("move_to", |a: &mut AppHandle, x: Dynamic, y: Dynamic| -> Result<(), Box<EvalAltResult>> {
         let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
         g.move_to(dyn_to_f64(x)?, dyn_to_f64(y)?, 0.04).map_err(err_box)
+    });
+    engine.register_fn("hover", |a: &mut AppHandle, x: Dynamic, y: Dynamic| -> Result<(), Box<EvalAltResult>> {
+        let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
+        g.hover(dyn_to_f64(x)?, dyn_to_f64(y)?).map_err(err_box)
     });
     engine.register_fn("drag_to", |a: &mut AppHandle, x: Dynamic, y: Dynamic| -> Result<(), Box<EvalAltResult>> {
         let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;

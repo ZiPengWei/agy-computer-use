@@ -148,6 +148,7 @@ pub fn check_batch_step(action: &str, step: &Value, default_app: Option<&str>) -
         "screenshot" => "desktop_screenshot",
         "draw" | "draw_path" | "draw_shape" => "desktop_draw",
         "drag" | "drag_to" => "drag",
+        "hover" => "move_to",
         "act" | "click_element" | "set_value" => "desktop_act",
         "browser" => "desktop_browser",
         other => other,
@@ -1182,6 +1183,10 @@ allow:
       constraints:
         app:
           allowed: [VideoFusion-macOS]
+    - tool: move_to
+      constraints:
+        app:
+          allowed: [VideoFusion-macOS]
 "#;
         let eng = PolicyEngine::from_str_for_test(yaml, "yaml").unwrap();
         if let Ok(mut g) = policy_lock().write() {
@@ -1189,8 +1194,10 @@ allow:
         }
         assert!(check_batch_step("drag", &json!({"app": "VideoFusion-macOS", "from": [10, 10], "to": [100, 10]}), None).is_ok());
         assert!(check_batch_step("drag_to", &json!({"app": "VideoFusion-macOS", "x": 100, "y": 10}), None).is_ok());
+        assert!(check_batch_step("hover", &json!({"app": "VideoFusion-macOS", "x": 100, "y": 10}), None).is_ok());
         assert!(check_batch_step("drag", &json!({"app": "WeChat", "from": [10, 10], "to": [100, 10]}), None).is_err());
         assert!(check_batch_step("drag_to", &json!({"app": "WeChat", "x": 100, "y": 10}), None).is_err());
+        assert!(check_batch_step("hover", &json!({"app": "WeChat", "x": 100, "y": 10}), None).is_err());
 
         if let Ok(mut g) = policy_lock().write() {
             *g = PolicyEngine::Unrestricted;

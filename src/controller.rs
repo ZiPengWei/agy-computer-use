@@ -224,6 +224,27 @@ mod plat {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn post_hover(
+        pid: u32,
+        window_id: u64,
+        bounds: Option<Bounds>,
+        gx: f64,
+        gy: f64,
+        modifiers: &[String],
+        use_physical: bool,
+    ) -> Result<(), String> {
+        let flags = ax::modifiers_to_cg_flags(modifiers);
+        if use_physical {
+            ax::post_physical_mouse(5, gx, gy, 0, 0, flags);
+        } else if pid == 0 {
+            return Err("No target application window resolved (pid=0); specify 'app' so the physical mouse is never hijacked.".into());
+        } else {
+            ax::post_hover_to_pid(pid, window_id, bounds, gx, gy, flags);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn post_click(
         pid: u32,
         window_id: u64,
@@ -475,6 +496,7 @@ mod plat {
             if ax::ax_insert_text_in_window(pid, window_id, text, bounds) {
                 return Ok(());
             }
+            return post_write_text(pid, window_id, text, 0, bounds, false);
         }
         set_clipboard_text(text);
         thread::sleep(Duration::from_millis(35));
@@ -637,6 +659,19 @@ mod plat {
     ) -> Result<(), String> {
         let mk_mods = windows::modifiers_to_mk_flags(modifiers);
         windows::post_move_in_window(window_id, gx, gy, dragging, button, mk_mods, use_physical)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_hover(
+        pid: u32,
+        window_id: u64,
+        bounds: Option<Bounds>,
+        gx: f64,
+        gy: f64,
+        modifiers: &[String],
+        use_physical: bool,
+    ) -> Result<(), String> {
+        post_move(pid, window_id, bounds, gx, gy, false, "left", modifiers, use_physical)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1112,7 +1147,8 @@ impl DesktopController {
         self.check_failsafe()?;
         let trimmed = app_name.trim();
         let is_url = trimmed.starts_with("http://") || trimmed.starts_with("https://");
-        if background && !is_url {
+        let eff_background = background || !physical_mouse_allowed_by_env();
+        if eff_background && !is_url {
             if let Some(existing) = self.resolve_app_window(trimmed) {
                 self.remember_bound_target(existing.pid, existing.window_id);
                 if self.hud.is_enabled() {
@@ -1127,7 +1163,7 @@ impl DesktopController {
                 return Ok(Some(existing));
             }
         }
-        plat::open_app(app_name, background)?;
+        plat::open_app(app_name, eff_background)?;
         let deadline = Instant::now() + Duration::from_secs_f64(wait_sec.max(0.0));
         let mut found = None;
         while Instant::now() <= deadline {
@@ -1253,9 +1289,10 @@ impl DesktopController {
         auto_launch: bool,
         background: bool,
     ) -> Result<AppTarget, String> {
+        let eff_background = background || !physical_mouse_allowed_by_env();
         let mut win = self.resolve_app_window(app_name);
         if win.is_none() && auto_launch {
-            let _ = plat::open_app(app_name, background);
+            let _ = plat::open_app(app_name, eff_background);
             let deadline = Instant::now() + Duration::from_secs_f64(3.5);
             while Instant::now() < deadline {
                 if let Some(w) = self.resolve_app_window(app_name) {
@@ -1266,7 +1303,7 @@ impl DesktopController {
             }
         }
         let mut info = win.ok_or_else(|| format!("Application window not found: {app_name}"))?;
-        let foreground = !background;
+        let foreground = !eff_background;
         if foreground {
             if !plat::activate_window(info.pid, info.window_id, Some(info.bounds)) {
                 let _ = plat::activate_app(&info.owner);
@@ -1773,10 +1810,17 @@ impl DesktopController {
             use_phys,
             Some("移动光标"),
         )?;
+        if !use_phys && pid > 0 {
+            plat::post_hover(pid, wid, bounds, x, y, &[], false)?;
+        }
         if let Ok(mut st) = self.state.lock() {
             st.virtual_cursor = (x, y);
         }
         Ok(())
+    }
+
+    pub fn hover(&self, x: f64, y: f64) -> Result<(), String> {
+        self.move_to(x, y, 0.04)
     }
 
     pub fn click(
@@ -1980,8 +2024,12 @@ impl DesktopController {
                     if pid > 0 { Some(pid) } else { None },
                 );
             }
-            plat::post_move(pid, wid, clamp_bounds, sx, sy, false, button, modifiers, use_phys)?;
-            thread::sleep(Duration::from_millis(if use_phys { 18 } else { 6 }));
+            if use_phys {
+                plat::post_move(pid, wid, clamp_bounds, sx, sy, false, button, modifiers, true)?;
+            } else {
+                plat::post_hover(pid, wid, clamp_bounds, sx, sy, modifiers, false)?;
+            }
+            thread::sleep(Duration::from_millis(if use_phys { 18 } else { 8 }));
             if let Some(g) = fg_guard.as_deref_mut() {
                 g.record_expected(sx, sy);
                 g.check()?;
@@ -2580,7 +2628,7 @@ impl AppTarget {
     }
 
     pub fn set_foreground(&mut self, enabled: bool) -> Result<(), String> {
-        if enabled {
+        if enabled && physical_mouse_allowed_by_env() {
             let _ = self.activate()?;
             self.foreground = true;
         } else {
@@ -2590,6 +2638,9 @@ impl AppTarget {
     }
 
     fn effective_use_phys(&self, force_dnd: bool) -> bool {
+        if !physical_mouse_allowed_by_env() {
+            return false;
+        }
         let (global_phys, _, _, _) = self.desktop.settings();
         global_phys || self.foreground || force_dnd
     }
@@ -2599,7 +2650,7 @@ impl AppTarget {
         force_dnd: bool,
         restore_cursor: bool,
     ) -> Result<Option<ForegroundGuard>, String> {
-        if self.foreground || force_dnd {
+        if self.effective_use_phys(force_dnd) && (self.foreground || force_dnd) {
             let activate_if_needed = force_dnd && !self.foreground;
             let guard = ForegroundGuard::enter(
                 self.pid,
@@ -2984,7 +3035,7 @@ impl AppTarget {
         use_ocr: bool,
         activate_first: bool,
     ) -> Result<TextMatch, String> {
-        if activate_first {
+        if activate_first && physical_mouse_allowed_by_env() {
             let _ = self.activate();
         }
         let hits = self.find_text(query, match_mode, fuzzy, use_ocr)?;
@@ -3020,7 +3071,7 @@ impl AppTarget {
     pub fn click_menu(&mut self, menu_path: &[String], activate: bool) -> Result<String, String> {
         self.desktop.check_failsafe()?;
         let _ = self.refresh();
-        if activate {
+        if activate && physical_mouse_allowed_by_env() {
             let _ = plat::activate_window(self.pid, self.window_id, Some(self.bounds));
             thread::sleep(Duration::from_millis(120));
         }
@@ -3301,8 +3352,15 @@ impl AppTarget {
             use_phys,
             Some("移动光标"),
         )?;
+        if !use_phys && self.pid > 0 {
+            plat::post_hover(self.pid, self.window_id, Some(self.bounds), end.0, end.1, &[], false)?;
+        }
         self.save_cursor_in_window(end.0, end.1);
         Ok(())
+    }
+
+    pub fn hover(&mut self, lx: f64, ly: f64) -> Result<(), String> {
+        self.move_to(lx, ly, 0.04)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3462,6 +3520,7 @@ impl AppTarget {
         let mut fg_guard = self.enter_fg_guard(system_dnd, true)?;
         let start = self.current_cursor_in_window();
         let end = self.local_to_screen(lx, ly);
+        let eff_hold_end = if system_dnd { hold_end_ms.max(40) } else { hold_end_ms };
         let final_pt = self.desktop.execute_drag_gesture(
             start,
             end,
@@ -3472,7 +3531,7 @@ impl AppTarget {
             duration_sec.max(0.14),
             button,
             modifiers,
-            hold_end_ms,
+            eff_hold_end,
             use_phys,
             fg_guard.as_mut(),
         )?;
@@ -3501,6 +3560,7 @@ impl AppTarget {
         let mut fg_guard = self.enter_fg_guard(system_dnd, true)?;
         let start = self.local_to_screen(x1, y1);
         let end = self.local_to_screen(x2, y2);
+        let eff_hold_end = if system_dnd { hold_end_ms.max(40) } else { hold_end_ms };
         let final_pt = self.desktop.execute_drag_gesture(
             start,
             end,
@@ -3511,7 +3571,7 @@ impl AppTarget {
             duration_sec.max(0.14),
             button,
             modifiers,
-            hold_end_ms,
+            eff_hold_end,
             use_phys,
             fg_guard.as_mut(),
         )?;
@@ -3863,4 +3923,41 @@ fn resolve_file_dialog_targets(
     }
 
     Ok((String::new(), Vec::new()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silent_background_lock_disables_physical_and_foreground_takeover_by_default() {
+        // Default environment must never permit hijacking physical mouse or foreground focus.
+        if std::env::var("COMPUTER_USE_ALLOW_PHYSICAL_MOUSE").is_err() {
+            assert!(!physical_mouse_allowed_by_env());
+            let ctrl = DesktopController::new(false);
+            ctrl.set_use_physical_mouse(true);
+            assert!(!ctrl.settings().0);
+
+            let dummy = WindowInfo {
+                window_id: 999999,
+                owner: "MockQtApp".into(),
+                pid: 99999,
+                title: "Mock".into(),
+                layer: 0,
+                bounds: Bounds {
+                    x: 100,
+                    y: 100,
+                    width: 600,
+                    height: 400,
+                },
+                z_index: 5,
+                occluded: true,
+            };
+            let mut target = AppTarget::from_window(Arc::clone(&ctrl), "MockQtApp".into(), dummy);
+            target.set_foreground(true).expect("set_foreground should silently no-op");
+            assert!(!target.foreground);
+            assert!(!target.effective_use_phys(false));
+            assert!(!target.effective_use_phys(true));
+        }
+    }
 }

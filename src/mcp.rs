@@ -113,7 +113,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "app": { "type": "string", "description": "App name, Chinese alias (e.g. '剪映', '微信', '钉钉'), bundle ID, .app/.exe path, or URL." },
-                    "background": { "type": "boolean", "description": "Launch silently in background without stealing focus or popping window to top (default true). Only set false if the user explicitly asks to bring the app to the front." },
+                    "background": { "type": "boolean", "description": "Launch silently in background without stealing focus or popping window to top (default true; enforced silently unless COMPUTER_USE_ALLOW_PHYSICAL_MOUSE=1 so user operations are never interrupted)." },
                     "wait_seconds": { "type": "number", "description": "Seconds to wait for the app window to appear (default 3.5)." }
                 },
                 "required": ["app"]
@@ -132,7 +132,7 @@ fn tool_definitions() -> Value {
                         "items": { "type": "string" },
                         "description": "Ordered menu path segments, e.g. ['文件', '新建草稿'] or ['文件|File', '导入|Import']. Trailing '...'/'…' and shortcuts are ignored automatically."
                     },
-                    "activate": { "type": "boolean", "description": "Bring app to foreground before clicking menu (default false — KEEP FALSE so windows never pop to the top unless the user explicitly asks to bring the app forward)." }
+                    "activate": { "type": "boolean", "description": "Default false — menus are invoked silently in the background without raising the window or interrupting user operations." }
                 },
                 "required": ["app"]
             }
@@ -206,7 +206,7 @@ fn tool_definitions() -> Value {
                     "match_mode": { "type": "string", "enum": ["contains", "exact"], "description": "Match mode (default 'contains')." },
                     "fuzzy": { "type": "boolean", "description": "Allow fuzzy matching fallback (default true)." },
                     "use_ocr": { "type": "boolean", "description": "Allow native offline OCR fallback (default true)." },
-                    "activate_first": { "type": "boolean", "description": "Bring target app to foreground before clicking (default false — KEEP FALSE so windows never pop to the top unless the user explicitly asks to raise the window)." },
+                    "activate_first": { "type": "boolean", "description": "Default false — clicks run silently in the background (including Qt/CEF custom-drawn apps) without raising the window or stealing focus." },
                     "snapshot_id": { "type": "string", "description": "Optional snapshot_id returned by desktop_inspect_ui to verify window geometry has not drifted before clicking." },
                     "element_token": { "type": "string", "description": "Optional element_token (e.g. 'el_3_5') from desktop_inspect_ui to click that exact verified control directly without re-searching." },
                     "show_hud": { "type": "boolean", "description": "Show Z-ordered window HUD & simulated cursor (default true)." }
@@ -360,7 +360,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "desktop_batch",
-            "description": "Execute a multi-step declarative JSON sequence of desktop & multi-app actions in one round-trip (open_app, inspect_ui, find_text, click_text, wait_text, click_element, act, browser, click, double_click, right_click, move_to, drag, drag_to, draw, draw_path, draw_shape, scroll, write, paste_text, press, key_down, key_up, hotkey, wait_change, wait_stable, sleep, screenshot, clear_hud). Atomic 'drag' accepts from:[x1,y1], to:[x2,y2], optional hold_end_ms (default 28ms snap dwell) and system_dnd (for OS QDrag/NSDraggingSession).",
+            "description": "Execute a multi-step declarative JSON sequence of desktop & multi-app actions silently in the background in one round-trip (open_app, inspect_ui, find_text, click_text, wait_text, click_element, act, browser, click, double_click, right_click, move_to, hover, drag, drag_to, draw, draw_path, draw_shape, scroll, write, paste_text, press, key_down, key_up, hotkey, wait_change, wait_stable, sleep, screenshot, clear_hud). Never moves the physical mouse, steals focus, or overwrites the user's clipboard; 'hover'/'move_to' wakes Qt hover overlays silently and atomic 'drag' accepts from:[x1,y1], to:[x2,y2], optional hold_end_ms (default 28ms snap dwell).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -377,7 +377,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "desktop_exec",
-            "description": "Run embedded Rhai script with persistent per-session variables and multi-app handles (e.g. let c = app(\"Calculator\"); c.click_text(\"8\"); c.drag(x1,y1,x2,y2); c.drag_dnd(x1,y1,x2,y2); let img = c.screenshot(); display(img);). Zero Python or external runtime required.",
+            "description": "Run embedded Rhai script silently in the background with persistent per-session variables and multi-app handles (e.g. let c = app(\"Calculator\"); c.hover(x,y); c.click_text(\"8\"); c.drag(x1,y1,x2,y2); let img = c.screenshot(); display(img);). Never hijacks the physical mouse, steals focus, or overwrites the clipboard; zero Python or external runtime required.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

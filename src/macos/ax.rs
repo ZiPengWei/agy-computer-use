@@ -1783,6 +1783,60 @@ pub fn post_mouse_to_pid(
     }
 }
 
+/// Deliver a silent background hover/move event to `(pid, window_id)` at `(gx, gy)`.
+/// Sends standard `kCGEventMouseMoved` for AppKit/Chromium/Electron, and for Qt (`is_qt_family`)
+/// appends a zero-side-effect `OtherMouseDown`+`OtherMouseUp` (`cg_button = 6`, `Qt::ExtraButton4`)
+/// so `QNSView::handleMouseEvent` synthesizes `QMouseEvent(MouseMove, NoButton)` + `QHoverEvent(HoverMove)`
+/// in the background without moving the physical cursor, raising the window, or clicking Left/Right/Middle/Back/Forward.
+pub fn post_hover_to_pid(
+    pid: u32,
+    window_id: u64,
+    bounds: Option<Bounds>,
+    gx: f64,
+    gy: f64,
+    flags: u64,
+) {
+    if pid == 0 {
+        return;
+    }
+    post_mouse_to_pid(
+        pid,
+        window_id,
+        bounds,
+        K_CG_EVENT_MOUSE_MOVED,
+        gx,
+        gy,
+        K_CG_MOUSE_BUTTON_LEFT,
+        0,
+        flags,
+    );
+    if is_qt_family(pid) {
+        const QT_HOVER_EXTRA_BUTTON: u32 = 6; // Maps to Qt::ExtraButton4 (ignored by buttons/tabs/menus)
+        post_mouse_to_pid(
+            pid,
+            window_id,
+            bounds,
+            K_CG_EVENT_OTHER_MOUSE_DOWN,
+            gx,
+            gy,
+            QT_HOVER_EXTRA_BUTTON,
+            1,
+            flags,
+        );
+        post_mouse_to_pid(
+            pid,
+            window_id,
+            bounds,
+            K_CG_EVENT_OTHER_MOUSE_UP,
+            gx,
+            gy,
+            QT_HOVER_EXTRA_BUTTON,
+            1,
+            flags,
+        );
+    }
+}
+
 pub fn post_physical_mouse(
     event_type: u32,
     gx: f64,

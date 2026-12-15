@@ -1,6 +1,6 @@
 # Agent 自动安装指南
 
-本手册面向 **Antigravity**、**Codex**、**Claude Code** 及其他具备本地命令执行能力的 AI Agent，用于零人工干预地快速安装与核验 **Computer Use (v2.5.1 纯 Rust 零依赖原生版)** 插件（无需先调用 GitHub REST API 探路，直接下载 `releases/latest/download/computer-use-plugin.zip` 一步到位）。整个安装与运行过程**无需 Python、无需 Rust、不创建 `.venv`、不消耗外部模型 API，也不改动 Antigravity 主程序文件**。
+本手册面向 **Antigravity**、**Codex**、**Claude Code** 及其他具备本地命令执行能力的 AI Agent，用于零人工干预地快速安装与核验 **Computer Use (v2.5.2 纯 Rust 零依赖原生版)** 插件（无需先调用 GitHub REST API 探路，直接下载 `releases/latest/download/computer-use-plugin.zip` 一步到位）。整个安装与运行过程**无需 Python、无需 Rust、不创建 `.venv`、不消耗外部模型 API，也不改动 Antigravity 主程序文件**。
 
 ---
 
@@ -78,7 +78,7 @@
 
 ### 第 4 步：向用户汇报
 向用户简洁汇报：
-- 已安装的插件版本（如 `v2.5.1` 纯 Rust 零依赖原生引擎）及原生二进制路径；
+- 已安装的插件版本（如 `v2.5.2` 纯 Rust 零依赖原生引擎）及原生二进制路径；
 - 当前系统权限状态（若 macOS 尚未勾选，提醒前往 **系统设置 → 隐私与安全性** 为 **Antigravity** 勾选 **屏幕录制** 与 **辅助功能**）；
 - 给出直接可点击的插件管理页面链接：`[computer-use](customization://computer-use)`（不要使用 `plugin://` 协议）。
 

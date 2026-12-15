@@ -126,21 +126,14 @@ jobs:
           ## 简体中文 (__TAG__)
 
           ### 核心更新
-          - **macOS Qt / 剪映专业版 / 自绘无边框窗口零幻影后台直控**：
-            - 重构 `SkyLight` 后台 Key Window 预热（`prime_window_key_fast` 仅发送 `0x0D` 焦点记录，彻底移除 `(0, 0)` 与 `(84, 14)` 幻影点击预热），并在 `MouseMoved` 与 `MouseDown` 前置同步预热焦点，彻底解决剪映专业版（`VideoFusion-macOS`）及 Qt 自绘界面后台悬停失灵、误点标题栏菜单与首次点击吞事件问题。
-            - 独立拆分 `is_qt_family`（自动识别 `QtGui.framework` / `libqcocoa.dylib` / `videofusion` / `com.lemon.lvpro`），直接启用 `AXEnhancedUserInterface` 并跳过 `3 × 800ms` Chromium `AXWebArea` 轮询等待，大幅提速 Qt 应用 UI 树扫描。
-            - 修复 OCR 命中与纯坐标点击被外层大面积 `AXGroup` 容器（`AXPress`）截胡吞掉的缺陷：坐标点击与 OCR 视觉命中强制走真实窗口内坐标点击，并将 `ax_click_in_window` 容器面积阈值收紧至 `36,000 px²`（`AXRow` / `AXCell` 为 `16,000 px²`）。
-          - **零弧线精准直线拖拽（`drag`）与磁吸驻留（Snap Dwell）**：
-            - 修复拖拽过程中叠加人类正弦弧线偏移导致精细时间线垂直脱轨的缺陷：拖拽态（`dragging=true`）强制零弧线绝对直线插值。
-            - 新增原子拖拽动作（`desktop_batch` `"drag"` 步骤及 Rhai `drag(x1, y1, x2, y2)` / `drag(x1, y1, x2, y2, dur)`）：内置 `+4px` / `+10px` 拖拽阈值唤醒微步、线性平滑插值及末端 `hold_end_ms`（默认 `28ms`）磁吸对齐驻留后再松开鼠标，大幅提升剪映时间线裁剪与滑块调节精度。
-          - **全局快捷键防串窗守卫（`bound_key_target`）**：
-            - 移除未绑定目标时默认回退到当前前台窗口发送按键的危险行为：未通过 `app` / `app_bg` 绑定目标的全局 `press` / `hotkey` / `key_down` / `write` / `paste` 现直接返回结构化拒绝 `[REFUSAL:target_not_found]`，彻底杜绝用户在副屏切回微信/钉钉打字时被误发快捷键。
-          - **双熔断受控前台会话（`ForegroundGuard`）与系统级跨面板拖放（`drag_dnd`）**：
-            - 针对操作系统级 `QDrag::exec()` / `NSDraggingSession` 跨面板素材拖放，新增 Rhai `drag_dnd(x1, y1, x2, y2)`、`t.set_foreground(bool)` 及 `desktop_batch` `"drag"` 的 `system_dnd: true` 模式。
-            - 内置 `ForegroundGuard` 双重硬件级熔断器：**焦点丢失熔断**（目标应用失去前台焦点立即中止并返回 `[REFUSAL:focus_lost]`）与 **物理鼠标介入熔断**（检测到用户移动物理鼠标偏离预期轨迹 `> 18px` 立即中止并返回 `[REFUSAL:user_intervention]`），动作结束后（含熔断退出）自动释放按键并将物理光标归位至接管前坐标。
-          - **macOS 14–26+ 前台激活与长驻进程实时焦点检测修复**：
-            - 引入 `_SLPSSetFrontProcessWithOptions`（`SkyLight`）替代在 macOS 14+ 已失效的 `NSApplicationActivateIgnoringOtherApps`，修复 `app_bg(name, false)` / `desktop_open_app(background=false)` 无法唤起目标应用的问题。
-            - 修复无 RunLoop 的长驻 `mcp` 守护进程中 `NSWorkspace.frontmostApplication` 缓存冻结的缺陷：结合 `CFRunLoopRunInMode` 微泵与 `AXFocusedApplication` 实时查询当前真实活跃应用，并为应用包索引新增 60s TTL 缓存。
+          - **100% 非侵入式静默后台控制（硬锁零前台抢占、零物理鼠键限制）**：
+            - 全面硬锁默认静默后台策略：除非用户显式在环境变量设置 `COMPUTER_USE_ALLOW_PHYSICAL_MOUSE=1`，否则 `open_app` / `app_bg(..., false)` / `set_foreground(true)` / `drag_dnd` / `system_dnd: true` / `click_text(activate_first=true)` / `click_menu(activate=true)` 均严格以静默后台模式执行，**绝不置顶窗口、绝不抢前台焦点、绝不移动物理鼠标、绝不要求用户暂停操作鼠键**，用户在自动化执行期间可随时自由聊天、打字与切换应用。
+          - **macOS Qt / 剪映后台无副作用悬停唤醒（`hover` / `move_to`）**：
+            - 新增 `post_hover_to_pid`、Rhai `hover(x, y)` / `t.hover(x, y)` 与 `desktop_batch` `"hover"` 动作：对 Qt 家族应用（`is_qt_family`，如剪映 `VideoFusion-macOS`、PyQt、WPS 等），在后台 `move_to` / `hover` 终点及后台拖拽起手前自动附加无副作用扩展键事件（`cg_button = 6` / `Qt::ExtraButton4`，不触发左/右/中/前进/后退点击），无需置顶或动物理鼠标即可静默唤醒 `QHoverEvent` 悬停浮现控件（如剪映素材卡片的 `+` 入轨按钮）。
+          - **macOS 后台 `paste_text` 零剪贴板污染直投**：
+            - 当后台 `AXValue` 无法直接写入自绘/Qt/终端输入框时，macOS `post_paste_text` 现与 Windows 保持一致，自动回退至后台 Unicode 事件直投（`post_write_text` + `SLEventPostToPid`），**彻底不再覆盖用户系统剪贴板**。
+          - **延续 `v2.5.1` Qt/剪映后台增强**：
+            - 零 `(0,0)`/`(84,14)` 幻影点击预热、OCR/坐标点击跳过外层大容器 `AXPress` 拦截、零弧度直线磁吸拖拽（`drag` + `hold_end_ms`）及未绑定目标全局快捷键防串窗拦截（`[REFUSAL:target_not_found]`）。
 
           ### 快速安装与一键升级
           - **已安装 `v2.3.0+` 用户**：直接在 Antigravity 侧边栏打开 **Computer Use 控制台**，点击 **「检查更新」 → 「一键升级至 __TAG__」** 即可自动完成原子热替换并重载服务（也可运行 `run-cli.sh update` / `run-cli.cmd update`）。
@@ -153,21 +146,14 @@ jobs:
           ## English (__TAG__)
 
           ### Key Highlights
-          - **Zero-Phantom Background Control for Qt, Jianying Pro & Frameless Custom-Drawn Apps**:
-            - Rebuilt `SkyLight` background key-window priming (`prime_window_key_fast` now emits only the `0x0D` focus record, eliminating `(0, 0)` and `(84, 14)` phantom priming clicks) and primed focus prior to both `MouseMoved` and `MouseDown`, fixing hover/click drops and accidental titlebar clicks in Qt custom-drawn apps such as Jianying Pro (`VideoFusion-macOS`).
-            - Split `is_qt_family` detection (`QtGui.framework`, `libqcocoa.dylib`, `videofusion`, `com.lemon.lvpro`) from Chromium/CEF so Qt apps enable `AXEnhancedUserInterface` immediately without waiting for `3 × 800ms` `AXWebArea` polling timeouts.
-            - Prevented outer container `AXPress` hijacking on OCR and raw coordinate clicks (forcing coordinate delivery for non-AX hits and tightening `ax_click_in_window` container area caps to `36,000 px²`, or `16,000 px²` for `AXRow`/`AXCell`).
-          - **Zero-Arc Straight-Line Drag (`drag`) & Snap Dwell**:
-            - Disabled human-curve sine arcing whenever `dragging=true` so timeline trims and slider drags travel along an exact straight line with zero perpendicular drift.
-            - Added atomic drag actions (`"drag"` step in `desktop_batch` and `drag(x1, y1, x2, y2)` / `drag(x1, y1, x2, y2, dur)` in Rhai) featuring `+4px` / `+10px` drag-threshold wake micro-steps, linear interpolation, and configurable `hold_end_ms` (default `28ms`) snap dwell before mouse-up.
-          - **Bound-Target Keyboard Leak Guard (`bound_key_target`)**:
-            - Unbound global `press`, `hotkey`, `key_down`, `write`, and `paste` calls no longer fall back to whatever window the user is currently typing in; they now fail closed with `[REFUSAL:target_not_found]` unless explicitly bound via `app(...)` / `app_bg(...)`.
-          - **Dual-Breaker Scoped Foreground Guard (`ForegroundGuard`) & OS Drag-and-Drop (`drag_dnd`)**:
-            - Added `drag_dnd(x1, y1, x2, y2)`, `t.set_foreground(bool)` in Rhai, and `system_dnd: true` on `desktop_batch` `"drag"` for OS-level `QDrag::exec()` / `NSDraggingSession` cross-pane media drops.
-            - Guarded every foreground physical step with two hardware-level circuit breakers — **Focus-Loss Breaker** (`[REFUSAL:focus_lost]` if the target loses focus) and **User-Mouse-Intervention Breaker** (`[REFUSAL:user_intervention]` if physical cursor deviates `> 18px` from expected path) — while automatically releasing mouse state and restoring the user's original cursor coordinates on exit.
-          - **macOS 14–26+ Foreground Activation & Non-RunLoop Live Focus Tracking**:
-            - Wired `_SLPSSetFrontProcessWithOptions` (`SkyLight`) for reliable foreground activation on macOS 14/15/26+ where `NSApplicationActivateIgnoringOtherApps` is a no-op.
-            - Fixed stale `NSWorkspace.frontmostApplication` reads in long-lived non-RunLoop `mcp` daemons via `CFRunLoopRunInMode` pumping + `AXFocusedApplication` live queries, and added a 60s TTL cache for installed bundle resolution.
+          - **100% Non-Intrusive Silent Background Control (Hard-Locked Zero Focus Theft & Zero User Restriction)**:
+            - Hard-locked silent background execution across all entrypoints: unless the user explicitly sets `COMPUTER_USE_ALLOW_PHYSICAL_MOUSE=1` in the OS environment, `open_app`, `app_bg(..., false)`, `set_foreground(true)`, `drag_dnd`, `system_dnd: true`, `click_text(activate_first=true)`, and `click_menu(activate=true)` all run strictly in silent background mode — never raising windows, never stealing OS focus, never moving the physical mouse, and never restricting the user's concurrent mouse/keyboard work.
+          - **Silent Background Qt Hover Wakeup (`hover` / `move_to`) on macOS**:
+            - Added `post_hover_to_pid`, Rhai `hover(x, y)` / `t.hover(x, y)`, and `desktop_batch` `"hover"` action (mapped to `"move_to"` in policy enforcement): for Qt apps (`is_qt_family`, including Jianying Pro `VideoFusion-macOS` and PyQt), background `move_to`/`hover` and drag starts append a zero-side-effect `ExtraButton4` (`cg_button = 6`) pulse so `QNSView` synthesizes `QHoverEvent(HoverMove)` to reveal hover-only overlays without clicking Left/Right/Middle/Back/Forward or touching the physical cursor.
+          - **Zero-Clipboard Silent Background `paste_text` on macOS**:
+            - When `AXValue` cannot directly write into custom-drawn/Qt/Terminal inputs in background mode, macOS `post_paste_text` now falls back to direct background Unicode event streaming (`post_write_text` via `SLEventPostToPid`, matching Windows) instead of overwriting the user's system clipboard.
+          - **Carries Forward `v2.5.1` Qt Background Engine**:
+            - Zero `(0,0)`/`(84,14)` phantom priming clicks, OCR/coordinate click bypass of outer container `AXPress`, zero-arc straight-line snap drags (`drag` + `hold_end_ms`), and bound-target keyboard leak protection (`[REFUSAL:target_not_found]`).
 
           ### Quick Install & One-Click Upgrade
           - **Existing `v2.3.0+` Users**: Open the built-in **Computer Use** dashboard in Antigravity's sidebar and click **Check Updates → Upgrade to __TAG__** for atomic in-place hot self-upgrade (or run `run-cli.sh update` / `run-cli.cmd update`).
@@ -176,7 +162,7 @@ jobs:
             - **Windows**: Double-click `install-windows.bat` or run `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`
           EOF
           sed -i "s/__TAG__/${TAG_NAME}/g" release_notes.md
-          REL_TITLE="${TAG_NAME} - Qt/剪映零盲点后台直控、直线磁吸拖拽、防串键守卫与双熔断受控拖放 / Zero-Phantom Qt Control, Straight Snap Drag, Key-Leak Guard & Dual-Breaker DND"
+          REL_TITLE="${TAG_NAME} - 全链路静默后台直控、零物理鼠键限制、Qt 后台悬停唤醒与零剪贴板输入 / Full Silent Background Control, Zero User Restriction, Qt Hover Wakeup & Zero-Clipboard Input"
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" \
               dist/computer-use-plugin.zip \
