@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use image::RgbaImage;
 use rhai::serde::to_dynamic;
@@ -10,7 +10,11 @@ use rhai::{Array, Dynamic, Engine, EvalAltResult, Scope};
 use serde_json::{json, Value};
 
 use crate::controller::{AppTarget, DesktopController};
-use crate::vision_tools::{catmull_rom_subdivide, draw_coordinate_grid, generate_shape_strokes};
+use crate::types::Bounds;
+use crate::vision_tools::{
+    catmull_rom_subdivide, crop_logical_roi, draw_coordinate_grid, draw_coordinate_grid_with_offset,
+    generate_shape_strokes,
+};
 
 pub struct ExecOutput {
     pub logs: Vec<String>,
@@ -57,6 +61,26 @@ fn val_point_pair(v: &Value, key: &str) -> Option<(f64, f64)> {
     Some((x, y))
 }
 
+fn val_bounds(v: &Value, key: &str) -> Option<Bounds> {
+    let arr = v.get(key)?.as_array()?;
+    if arr.len() < 4 {
+        return None;
+    }
+    let x = arr[0].as_i64().or_else(|| arr[0].as_f64().map(|f| f.round() as i64))? as i32;
+    let y = arr[1].as_i64().or_else(|| arr[1].as_f64().map(|f| f.round() as i64))? as i32;
+    let w = arr[2].as_i64().or_else(|| arr[2].as_f64().map(|f| f.round() as i64))? as i32;
+    let h = arr[3].as_i64().or_else(|| arr[3].as_f64().map(|f| f.round() as i64))? as i32;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some(Bounds {
+        x,
+        y,
+        width: w,
+        height: h,
+    })
+}
+
 fn val_string_list(v: &Value, key: &str) -> Vec<String> {
     v.get(key)
         .and_then(Value::as_array)
@@ -68,16 +92,25 @@ fn val_string_list(v: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn is_non_skippable_refusal(err: &str) -> bool {
+    err.contains("[REFUSAL:user_intervention]")
+        || err.contains("[REFUSAL:policy_denied]")
+        || err.contains("[REFUSAL:confirmation_required]")
+}
+
 pub fn execute_batch(
     ctrl: &Arc<DesktopController>,
     steps: &[Value],
     default_app: Option<&str>,
 ) -> Result<ExecOutput, String> {
+    ctrl.begin_operation();
     let mut logs: Vec<String> = Vec::new();
     let mut images: Vec<(String, RgbaImage)> = Vec::new();
     let mut app_cache: HashMap<String, AppTarget> = HashMap::new();
+    let mut last_app_name: Option<String> = None;
 
     for (idx, step) in steps.iter().enumerate() {
+        ctrl.check_failsafe()?;
         let action = step
             .get("action")
             .or_else(|| step.get("op"))
@@ -88,6 +121,10 @@ pub fn execute_batch(
             .to_lowercase();
 
         let step_app = val_str(step, "app").or(default_app);
+        let optional = val_bool(step, "optional", false)
+            || val_str(step, "on_error")
+                .map(|s| s.eq_ignore_ascii_case("continue") || s.eq_ignore_ascii_case("skip"))
+                .unwrap_or(false);
         crate::policy::check_batch_step(&action, step, step_app)?;
 
         let get_or_open_target = |name: &str,
@@ -105,7 +142,41 @@ pub fn execute_batch(
             Ok(t)
         };
 
-        match action.as_str() {
+        // Local zero-LLM micro-decision guards (`if_text` / `unless_text`)
+        let cond_ocr = val_bool(step, "condition_ocr", false);
+        if let Some(cond_q) = val_str(step, "if_text") {
+            let cond_app = step_app.map(str::to_string).or_else(|| last_app_name.clone());
+            let Some(name) = cond_app.as_deref() else {
+                return Err(format!("step #{idx} if_text requires 'app'"));
+            };
+            let mut target = get_or_open_target(name, &mut app_cache, false, true)?;
+            let hits = target.find_text(cond_q, "contains", true, cond_ocr).unwrap_or_default();
+            app_cache.insert(name.to_string(), target);
+            if hits.is_empty() {
+                logs.push(format!("[#{idx}] [SKIPPED if_text=\"{cond_q}\" absent] {action}"));
+                continue;
+            }
+        }
+        if let Some(cond_q) = val_str(step, "unless_text") {
+            let cond_app = step_app.map(str::to_string).or_else(|| last_app_name.clone());
+            let Some(name) = cond_app.as_deref() else {
+                return Err(format!("step #{idx} unless_text requires 'app'"));
+            };
+            let mut target = get_or_open_target(name, &mut app_cache, false, true)?;
+            let hits = target.find_text(cond_q, "contains", true, cond_ocr).unwrap_or_default();
+            app_cache.insert(name.to_string(), target);
+            if !hits.is_empty() {
+                logs.push(format!("[#{idx}] [SKIPPED unless_text=\"{cond_q}\" present] {action}"));
+                continue;
+            }
+        }
+
+        if let Some(name) = step_app {
+            last_app_name = Some(name.to_string());
+        }
+
+        let step_res: Result<(), String> = (|| {
+            match action.as_str() {
             "open_app" => {
                 let name = step_app.ok_or_else(|| format!("step #{idx} open_app requires 'app'"))?;
                 let bg = val_bool(step, "background", true);
@@ -129,6 +200,9 @@ pub fn execute_batch(
                 let name = step_app.ok_or_else(|| format!("step #{idx} quit_app requires 'app'"))?;
                 ctrl.quit_app(name)?;
                 app_cache.remove(name);
+                if last_app_name.as_deref() == Some(name) {
+                    last_app_name = None;
+                }
                 logs.push(format!("[#{idx}] quit_app({name})"));
             }
             "inspect_ui" => {
@@ -169,13 +243,74 @@ pub fn execute_batch(
                 let mode = val_str(step, "match_mode").unwrap_or("contains");
                 let fuzzy = val_bool(step, "fuzzy", true);
                 let use_ocr = val_bool(step, "use_ocr", true);
+                let confirm = val_bool(step, "confirm", false);
+                crate::safety::check_high_risk_action(Some(query), &[], confirm)?;
+                let default_wait = if idx > 0 { 850 } else { 0 };
+                let wait_appear_ms = step
+                    .get("wait_appear_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(default_wait)
+                    .min(8000);
                 let mut target = get_or_open_target(name, &mut app_cache, false, true)?;
-                let m = target.click_text(query, button, clicks, occ, mode, fuzzy, use_ocr)?;
+                let deadline = Instant::now() + Duration::from_millis(wait_appear_ms);
+                let m = loop {
+                    ctrl.check_failsafe()?;
+                    // Fast native-AX polls while waiting for dialog/menu transition; run OCR only on final attempt.
+                    let now = Instant::now();
+                    let is_final = now >= deadline;
+                    match target.click_text(query, button, clicks, occ, mode, fuzzy, use_ocr && is_final) {
+                        Ok(hit) => break hit,
+                        Err(e) if !is_final && !is_non_skippable_refusal(&e) => {
+                            thread::sleep(Duration::from_millis(45));
+                            let _ = target.refresh();
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
                 app_cache.insert(name.to_string(), target);
                 logs.push(format!(
                     "[#{idx}] click_text({name}, \"{query}\") -> \"{}\" [{}] @({},{})",
                     m.matched, m.source, m.center.x, m.center.y
                 ));
+            }
+            "set_field" => {
+                let name = step_app.ok_or_else(|| format!("step #{idx} set_field requires 'app'"))?;
+                let query = val_str(step, "query")
+                    .or_else(|| val_str(step, "label"))
+                    .ok_or_else(|| format!("step #{idx} set_field requires 'query' or 'label'"))?;
+                let value = step
+                    .get("value")
+                    .or_else(|| step.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let submit = val_bool(step, "submit", false);
+                let default_wait = if idx > 0 { 850 } else { 200 };
+                let wait_appear_ms = step
+                    .get("wait_appear_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(default_wait);
+                let res = ctrl.set_field(name, query, value, submit, wait_appear_ms)?;
+                let via = res.get("delivered_via").and_then(Value::as_str).unwrap_or("ok");
+                logs.push(format!(
+                    "[#{idx}] set_field({name}, \"{query}\", len={}, submit={submit}) -> via={via}",
+                    value.len()
+                ));
+            }
+            "annotate" => {
+                let name = step_app.ok_or_else(|| format!("step #{idx} annotate requires 'app'"))?;
+                let replace = val_bool(step, "replace", false);
+                let items: Vec<Value> = if let Some(arr) = step.get("items").and_then(Value::as_array) {
+                    arr.clone()
+                } else {
+                    vec![step.clone()]
+                };
+                let res = ctrl.annotate_target(name, &items, replace)?;
+                let cnt = res.get("annotated_count").and_then(Value::as_u64).unwrap_or(0);
+                logs.push(format!("[#{idx}] annotate({name}, count={cnt})"));
+            }
+            "clear_annotations" => {
+                ctrl.clear_annotations(step_app);
+                logs.push(format!("[#{idx}] clear_annotations"));
             }
             "wait_text" => {
                 let name = step_app.ok_or_else(|| format!("step #{idx} wait_text requires 'app'"))?;
@@ -248,7 +383,8 @@ pub fn execute_batch(
                 let y = step.get("y").and_then(Value::as_f64);
                 let value = step.get("value").or_else(|| step.get("text")).and_then(Value::as_str);
                 let verify = val_bool(step, "verify", true);
-                let res = ctrl.act_element(
+                let confirm = val_bool(step, "confirm", false);
+                let res = ctrl.act_element_with_opts(
                     act_name,
                     step_app,
                     el_token,
@@ -259,6 +395,8 @@ pub fn execute_batch(
                     y,
                     value,
                     verify,
+                    confirm,
+                    false,
                 )?;
                 logs.push(format!(
                     "[#{idx}] act({act_name}, {}) -> via={}, verified_change={}",
@@ -500,13 +638,14 @@ pub fn execute_batch(
                 if keys.is_empty() {
                     return Err(format!("step #{idx} hotkey requires non-empty 'keys' array"));
                 }
+                let confirm = val_bool(step, "confirm", false);
                 if let Some(name) = step_app {
                     let mut target = get_or_open_target(name, &mut app_cache, false, true)?;
-                    target.hotkey(&keys)?;
+                    target.hotkey_with_confirm(&keys, confirm)?;
                     app_cache.insert(name.to_string(), target);
                     logs.push(format!("[#{idx}] hotkey({name}, {})", keys.join("+")));
                 } else {
-                    ctrl.hotkey(&keys)?;
+                    ctrl.hotkey_with_confirm(&keys, confirm)?;
                     logs.push(format!("[#{idx}] hotkey({})", keys.join("+")));
                 }
             }
@@ -566,6 +705,67 @@ pub fn execute_batch(
                 app_cache.insert(name.to_string(), target);
                 logs.push(format!("[#{idx}] wait_stable({name}) -> stable={ok}"));
             }
+            "wait_settled" => {
+                let name = step_app.ok_or_else(|| format!("step #{idx} wait_settled requires 'app'"))?;
+                let max_ms = val_u32(step, "max_ms", 450) as u64;
+                let quiet_ms = val_u32(step, "quiet_ms", 75) as u64;
+                let poll_ms = val_u32(step, "poll_ms", 45) as u64;
+                let mut target = get_or_open_target(name, &mut app_cache, false, true)?;
+                let (settled, elapsed_ms) = target.wait_settled(max_ms, quiet_ms, poll_ms)?;
+                app_cache.insert(name.to_string(), target);
+                logs.push(format!(
+                    "[#{idx}] wait_settled({name}) -> settled={settled} in {elapsed_ms}ms"
+                ));
+            }
+            "ocr_region" => {
+                let name = step_app.ok_or_else(|| format!("step #{idx} ocr_region requires 'app'"))?;
+                let crop = val_bounds(step, "crop").or_else(|| val_bounds(step, "region"));
+                let mut target = get_or_open_target(name, &mut app_cache, false, true)?;
+                let lines = target.ocr_region(crop)?;
+                app_cache.insert(name.to_string(), target);
+                let formatted: Vec<String> = lines
+                    .iter()
+                    .take(25)
+                    .map(|l| format!("\"{}\" @({},{})", l.text.replace('\n', " ").trim(), l.center.x, l.center.y))
+                    .collect();
+                let preview = if formatted.is_empty() {
+                    "(no text)".to_string()
+                } else {
+                    formatted.join(" | ")
+                };
+                logs.push(format!("[#{idx}] ocr_region({name}, count={}): {preview}", lines.len()));
+            }
+            "hover_click_emerging" => {
+                let name = step_app.ok_or_else(|| format!("step #{idx} hover_click_emerging requires 'app'"))?;
+                let x = val_f64(step, "x", 0.0);
+                let y = val_f64(step, "y", 0.0);
+                let radius = val_i32(step, "radius", 110);
+                let settle_ms = val_u32(step, "settle_ms", 130) as u64;
+                let prefer_corner = val_str(step, "prefer_corner");
+                let button = val_str(step, "button").unwrap_or("left");
+                let mut target = get_or_open_target(name, &mut app_cache, false, true)?;
+                let res = target.hover_click_emerging(x, y, radius, settle_ms, prefer_corner, button)?;
+                app_cache.insert(name.to_string(), target);
+                logs.push(format!("[#{idx}] hover_click_emerging({name}, ({x},{y})) -> {res}"));
+            }
+            "scroll_until_text" => {
+                let name = step_app.ok_or_else(|| format!("step #{idx} scroll_until_text requires 'app'"))?;
+                let query = val_str(step, "query")
+                    .ok_or_else(|| format!("step #{idx} scroll_until_text requires 'query'"))?;
+                let clicks = val_i32(step, "clicks", -5);
+                let max_steps = val_u32(step, "max_steps", 8);
+                let x = step.get("x").and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|i| i as f64)));
+                let y = step.get("y").and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|i| i as f64)));
+                let settle_ms = val_u32(step, "settle_ms", 120) as u64;
+                let click_found = val_bool(step, "click", false);
+                let mut target = get_or_open_target(name, &mut app_cache, false, true)?;
+                let m = target.scroll_until_text(query, clicks, max_steps, x, y, settle_ms, click_found)?;
+                app_cache.insert(name.to_string(), target);
+                logs.push(format!(
+                    "[#{idx}] scroll_until_text({name}, \"{query}\") -> \"{}\" @({},{}) clicked={click_found}",
+                    m.text, m.center.x, m.center.y
+                ));
+            }
             "sleep" => {
                 let sec = val_f64(step, "seconds", val_f64(step, "sec", 0.3)).clamp(0.0, 60.0);
                 thread::sleep(Duration::from_secs_f64(sec));
@@ -575,24 +775,86 @@ pub fn execute_batch(
                 let som = val_bool(step, "annotate_som", false);
                 let grid = val_bool(step, "annotate_grid", false);
                 let grid_step = val_i32(step, "grid_step", 100);
+                let crop = val_bounds(step, "crop").or_else(|| val_bounds(step, "region"));
+                let include_ocr = val_bool(step, "include_ocr", false);
                 if let Some(name) = step_app {
                     let mut target = get_or_open_target(name, &mut app_cache, false, true)?;
                     let obs = target.observe(som, false, 0.0)?;
-                    let logical = Some((target.bounds.width, target.bounds.height));
+                    let full_logical = Some((target.bounds.width, target.bounds.height));
                     app_cache.insert(name.to_string(), target);
-                    if let Some(mut img) = obs.image {
-                        if grid {
-                            img = draw_coordinate_grid(&img, logical, grid_step);
+                    if let Some(raw_img) = obs.image {
+                        let (mut img, eff_logical, offset) = if let Some(c) = crop {
+                            if let Some((sub, clamped)) = crop_logical_roi(&raw_img, full_logical, c) {
+                                (sub, Some((clamped.width, clamped.height)), (clamped.x, clamped.y))
+                            } else {
+                                (raw_img, full_logical, (0, 0))
+                            }
+                        } else {
+                            (raw_img, full_logical, (0, 0))
+                        };
+                        if include_ocr {
+                            let lines = ctrl.ocr_image(&img, eff_logical);
+                            let brief: Vec<String> = lines
+                                .iter()
+                                .take(24)
+                                .map(|l| {
+                                    format!(
+                                        "\"{}\" @({},{})",
+                                        l.text.replace('\n', " ").trim(),
+                                        l.center.x + offset.0,
+                                        l.center.y + offset.1
+                                    )
+                                })
+                                .collect();
+                            if !brief.is_empty() {
+                                logs.push(format!("[#{idx}] screenshot_ocr({name}): {}", brief.join(" | ")));
+                            }
                         }
-                        logs.push(format!("[#{idx}] screenshot({name}, {}x{}, grid={grid})", img.width(), img.height()));
+                        if grid {
+                            img = draw_coordinate_grid_with_offset(&img, eff_logical, grid_step, offset);
+                        }
+                        logs.push(format!(
+                            "[#{idx}] screenshot({name}, {}x{}, grid={grid}, crop={:?}, ocr={include_ocr})",
+                            img.width(),
+                            img.height(),
+                            crop.map(|b| [b.x, b.y, b.width, b.height])
+                        ));
                         images.push((format!("step_{idx}_{name}"), img));
                     }
                 } else {
-                    let mut img = ctrl.screenshot(None)?;
-                    if grid {
-                        img = draw_coordinate_grid(&img, Some(ctrl.screen_size()), grid_step);
+                    let raw_img = ctrl.screenshot(crop)?;
+                    let eff_logical = crop
+                        .map(|c| (c.width, c.height))
+                        .or_else(|| Some(ctrl.screen_size()));
+                    let offset = crop.map(|c| (c.x, c.y)).unwrap_or((0, 0));
+                    if include_ocr {
+                        let lines = ctrl.ocr_image(&raw_img, eff_logical);
+                        let brief: Vec<String> = lines
+                            .iter()
+                            .take(24)
+                            .map(|l| {
+                                format!(
+                                    "\"{}\" @({},{})",
+                                    l.text.replace('\n', " ").trim(),
+                                    l.center.x + offset.0,
+                                    l.center.y + offset.1
+                                )
+                            })
+                            .collect();
+                        if !brief.is_empty() {
+                            logs.push(format!("[#{idx}] screenshot_ocr(screen): {}", brief.join(" | ")));
+                        }
                     }
-                    logs.push(format!("[#{idx}] screenshot(screen, {}x{}, grid={grid})", img.width(), img.height()));
+                    let mut img = raw_img;
+                    if grid {
+                        img = draw_coordinate_grid_with_offset(&img, eff_logical, grid_step, offset);
+                    }
+                    logs.push(format!(
+                        "[#{idx}] screenshot(screen, {}x{}, grid={grid}, crop={:?}, ocr={include_ocr})",
+                        img.width(),
+                        img.height(),
+                        crop.map(|b| [b.x, b.y, b.width, b.height])
+                    ));
                     images.push((format!("step_{idx}_screen"), img));
                 }
             }
@@ -603,13 +865,38 @@ pub fn execute_batch(
             other => {
                 return Err(format!("Unsupported batch action at step #{idx}: {other}"));
             }
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = step_res {
+            if optional && !is_non_skippable_refusal(&err) {
+                logs.push(format!("[#{idx}] [SKIPPED optional] {action}: {err}"));
+            } else {
+                return Err(err);
+            }
         }
     }
+
+    // Attach compact final `ui_delta` for the last touched application so the LLM can proceed
+    // immediately on the next turn without calling `desktop_inspect_ui`.
+    let ui_delta = last_app_name.as_deref().and_then(|name| {
+        let mut target = app_cache.get(name).cloned().or_else(|| ctrl.app(name, false, true).ok())?;
+        target.last_refresh_at = None;
+        let win = target.refresh().ok()?;
+        ctrl.capture_ui_delta(&win, None)
+    });
 
     Ok(ExecOutput {
         logs,
         images,
-        result: Some(json!({ "steps_executed": steps.len() }).to_string()),
+        result: Some(
+            json!({
+                "steps_executed": steps.len(),
+                "ui_delta": ui_delta
+            })
+            .to_string(),
+        ),
     })
 }
 
@@ -979,6 +1266,122 @@ fn build_rhai_engine(ctrl: Arc<DesktopController>, cap: Arc<Mutex<CaptureBuf>>) 
         let img = draw_coordinate_grid(&raw, Some((g.bounds.width, g.bounds.height)), dyn_to_i64(step)? as i32);
         Ok(ImgHandle { inner: Arc::new(img) })
     });
+    engine.register_fn(
+        "screenshot_crop",
+        |a: &mut AppHandle, x: Dynamic, y: Dynamic, w: Dynamic, h: Dynamic| -> Result<ImgHandle, Box<EvalAltResult>> {
+            let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
+            let raw = g.screenshot().map_err(err_box)?;
+            let crop = Bounds {
+                x: dyn_to_i64(x)? as i32,
+                y: dyn_to_i64(y)? as i32,
+                width: dyn_to_i64(w)? as i32,
+                height: dyn_to_i64(h)? as i32,
+            };
+            let (sub, _) = crop_logical_roi(&raw, Some((g.bounds.width, g.bounds.height)), crop)
+                .ok_or_else(|| err_box("Invalid screenshot_crop bounds"))?;
+            Ok(ImgHandle { inner: Arc::new(sub) })
+        },
+    );
+    engine.register_fn(
+        "screenshot_crop_grid",
+        |a: &mut AppHandle, x: Dynamic, y: Dynamic, w: Dynamic, h: Dynamic, step: Dynamic| -> Result<ImgHandle, Box<EvalAltResult>> {
+            let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
+            let raw = g.screenshot().map_err(err_box)?;
+            let crop = Bounds {
+                x: dyn_to_i64(x)? as i32,
+                y: dyn_to_i64(y)? as i32,
+                width: dyn_to_i64(w)? as i32,
+                height: dyn_to_i64(h)? as i32,
+            };
+            let (sub, clamped) = crop_logical_roi(&raw, Some((g.bounds.width, g.bounds.height)), crop)
+                .ok_or_else(|| err_box("Invalid screenshot_crop_grid bounds"))?;
+            let img = draw_coordinate_grid_with_offset(
+                &sub,
+                Some((clamped.width, clamped.height)),
+                dyn_to_i64(step)? as i32,
+                (clamped.x, clamped.y),
+            );
+            Ok(ImgHandle { inner: Arc::new(img) })
+        },
+    );
+    engine.register_fn(
+        "ocr_region",
+        |a: &mut AppHandle, x: Dynamic, y: Dynamic, w: Dynamic, h: Dynamic| -> Result<String, Box<EvalAltResult>> {
+            let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
+            let crop = Bounds {
+                x: dyn_to_i64(x)? as i32,
+                y: dyn_to_i64(y)? as i32,
+                width: dyn_to_i64(w)? as i32,
+                height: dyn_to_i64(h)? as i32,
+            };
+            let lines = g.ocr_region(Some(crop)).map_err(err_box)?;
+            let out: Vec<String> = lines
+                .iter()
+                .take(30)
+                .map(|l| format!("\"{}\" @({},{})", l.text.replace('\n', " ").trim(), l.center.x, l.center.y))
+                .collect();
+            Ok(out.join("\n"))
+        },
+    );
+    engine.register_fn("wait_settled", |a: &mut AppHandle| -> Result<bool, Box<EvalAltResult>> {
+        let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
+        let (ok, _) = g.wait_settled(450, 75, 45).map_err(err_box)?;
+        Ok(ok)
+    });
+    engine.register_fn("wait_settled", |a: &mut AppHandle, max_ms: Dynamic| -> Result<bool, Box<EvalAltResult>> {
+        let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
+        let (ok, _) = g.wait_settled(dyn_to_i64(max_ms)?.max(60) as u64, 75, 45).map_err(err_box)?;
+        Ok(ok)
+    });
+    engine.register_fn(
+        "hover_click_emerging",
+        |a: &mut AppHandle, x: Dynamic, y: Dynamic| -> Result<Dynamic, Box<EvalAltResult>> {
+            let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
+            let res = g
+                .hover_click_emerging(dyn_to_f64(x)?, dyn_to_f64(y)?, 110, 130, None, "left")
+                .map_err(err_box)?;
+            to_dynamic(&res)
+        },
+    );
+    engine.register_fn(
+        "hover_click_emerging",
+        |a: &mut AppHandle, x: Dynamic, y: Dynamic, prefer_corner: &str| -> Result<Dynamic, Box<EvalAltResult>> {
+            let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
+            let corner = if prefer_corner.trim().is_empty() { None } else { Some(prefer_corner) };
+            let res = g
+                .hover_click_emerging(dyn_to_f64(x)?, dyn_to_f64(y)?, 110, 130, corner, "left")
+                .map_err(err_box)?;
+            to_dynamic(&res)
+        },
+    );
+    engine.register_fn(
+        "scroll_until_text",
+        |a: &mut AppHandle, query: &str, clicks: Dynamic, max_steps: Dynamic| -> Result<Dynamic, Box<EvalAltResult>> {
+            let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
+            let m = g
+                .scroll_until_text(query, dyn_to_i64(clicks)? as i32, dyn_to_i64(max_steps)?.max(1) as u32, None, None, 120, false)
+                .map_err(err_box)?;
+            to_dynamic(&m)
+        },
+    );
+    engine.register_fn(
+        "scroll_until_text",
+        |a: &mut AppHandle, query: &str, clicks: Dynamic, max_steps: Dynamic, x: Dynamic, y: Dynamic| -> Result<Dynamic, Box<EvalAltResult>> {
+            let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
+            let m = g
+                .scroll_until_text(
+                    query,
+                    dyn_to_i64(clicks)? as i32,
+                    dyn_to_i64(max_steps)?.max(1) as u32,
+                    Some(dyn_to_f64(x)?),
+                    Some(dyn_to_f64(y)?),
+                    120,
+                    false,
+                )
+                .map_err(err_box)?;
+            to_dynamic(&m)
+        },
+    );
     engine.register_fn("inspect_ui", |a: &mut AppHandle| -> Result<String, Box<EvalAltResult>> {
         let mut g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
         let res = g.inspect_ui(80, false, false).map_err(err_box)?;
@@ -1219,6 +1622,39 @@ fn build_rhai_engine(ctrl: Arc<DesktopController>, cap: Arc<Mutex<CaptureBuf>>) 
         let res = g.file_dialog(&paths, None, &[], false, None, confirm, None).map_err(err_box)?;
         to_dynamic(&res)
     });
+    engine.register_fn("set_field", |a: &mut AppHandle, query: &str, value: &str| -> Result<Dynamic, Box<EvalAltResult>> {
+        let (ctrl, owner) = {
+            let g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
+            (Arc::clone(&g.desktop), g.owner.clone())
+        };
+        let res = ctrl.set_field(&owner, query, value, false, 600).map_err(err_box)?;
+        to_dynamic(&res)
+    });
+    engine.register_fn("annotate_text", |a: &mut AppHandle, query: &str, label: &str| -> Result<Dynamic, Box<EvalAltResult>> {
+        let (ctrl, owner) = {
+            let g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
+            (Arc::clone(&g.desktop), g.owner.clone())
+        };
+        let item = json!({ "shape": "highlight", "query": query, "label": label });
+        let res = ctrl.annotate_target(&owner, &[item], false).map_err(err_box)?;
+        to_dynamic(&res)
+    });
+    engine.register_fn("annotate_point", |a: &mut AppHandle, x: Dynamic, y: Dynamic, label: &str| -> Result<Dynamic, Box<EvalAltResult>> {
+        let px = dyn_to_f64(x)?;
+        let py = dyn_to_f64(y)?;
+        let (ctrl, owner) = {
+            let g = a.inner.lock().map_err(|_| err_box("AppTarget lock poisoned"))?;
+            (Arc::clone(&g.desktop), g.owner.clone())
+        };
+        let item = json!({ "shape": "circle", "x": px, "y": py, "label": label });
+        let res = ctrl.annotate_target(&owner, &[item], false).map_err(err_box)?;
+        to_dynamic(&res)
+    });
+    engine.register_fn("clear_annotations", |a: &mut AppHandle| {
+        if let Ok(g) = a.inner.lock() {
+            g.desktop.clear_annotations(Some(&g.owner));
+        }
+    });
     engine.register_fn("clear_hud", |a: &mut AppHandle| {
         if let Ok(g) = a.inner.lock() {
             g.clear_hud();
@@ -1323,5 +1759,71 @@ impl SessionManager {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn val_bounds_parses_valid_and_rejects_invalid_crops() {
+        let ok = json!({ "crop": [100, 200, 320, 240] });
+        assert_eq!(
+            val_bounds(&ok, "crop"),
+            Some(Bounds { x: 100, y: 200, width: 320, height: 240 })
+        );
+        let zero = json!({ "crop": [10, 20, 0, 50] });
+        assert_eq!(val_bounds(&zero, "crop"), None);
+        let short = json!({ "crop": [10, 20, 30] });
+        assert_eq!(val_bounds(&short, "crop"), None);
+    }
+
+    #[test]
+    fn batch_validates_v27_action_arguments_and_rhai_compiles_new_methods() {
+        let ctrl = DesktopController::new(false);
+        let err1 = execute_batch(&ctrl, &[json!({ "action": "scroll_until_text", "app": "NonExistentAppXYZ" })], None)
+            .err()
+            .expect("missing query should fail");
+        assert!(err1.contains("requires 'query'"));
+
+        let err2 = execute_batch(&ctrl, &[json!({ "action": "hover_click_emerging", "x": 100, "y": 100 })], None)
+            .err()
+            .expect("missing app should fail");
+        assert!(err2.contains("requires 'app'"));
+
+        let err3 = execute_batch(&ctrl, &[json!({ "action": "ocr_region", "crop": [0, 0, 100, 100] })], None)
+            .err()
+            .expect("missing app should fail");
+        assert!(err3.contains("requires 'app'"));
+
+        let err4 = execute_batch(&ctrl, &[json!({ "action": "wait_settled", "max_ms": 200 })], None)
+            .err()
+            .expect("missing app should fail");
+        assert!(err4.contains("requires 'app'"));
+
+        // Verify Rhai engine compiles a script referencing all v2.7.0 AppHandle methods
+        let capture = Arc::new(Mutex::new(CaptureBuf {
+            logs: Vec::new(),
+            images: Vec::new(),
+        }));
+        let engine = build_rhai_engine(ctrl, capture);
+        engine
+            .compile(
+                r#"
+                fn check(a) {
+                    let _ok = a.wait_settled();
+                    let _ok2 = a.wait_settled(300);
+                    let _txt = a.ocr_region(0, 0, 100, 100);
+                    let _i1 = a.screenshot_crop(0, 0, 100, 100);
+                    let _i2 = a.screenshot_crop_grid(0, 0, 100, 100, 50);
+                    let _h1 = a.hover_click_emerging(100, 100);
+                    let _h2 = a.hover_click_emerging(100, 100, "bottom_right");
+                    let _s1 = a.scroll_until_text("暗角", -5, 6);
+                    let _s2 = a.scroll_until_text("暗角", -5, 6, 1100, 260);
+                }
+                "#,
+            )
+            .expect("Rhai script with v2.7.0 AppHandle methods should compile cleanly");
     }
 }

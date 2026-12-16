@@ -3,7 +3,7 @@
   <h1>Computer Use</h1>
   <p><strong>Antigravity（反重力）跨平台纯 Rust 零依赖本机桌面直控插件</strong></p>
   <p>无需 Python · 无需 Rust · 无浏览器沙盒隔离 · 零外部 API 依赖 · 原生支持 macOS 与 Windows</p>
-  <p>v2.5.2 | Pure Rust Native Binary | MIT License | Antigravity 2.0+ | macOS (arm64/x64) &amp; Windows (x64)</p>
+  <p>v2.7.0 | Pure Rust Native Binary | MIT License | Antigravity 2.0+ | macOS (arm64/x64) &amp; Windows (x64)</p>
   <p><strong>简体中文</strong> | <a href="README_EN.md">English</a></p>
   <p>
     <a href="#方式一发给-agent-一句话自动安装推荐">Agent 一键安装</a> |
@@ -87,7 +87,7 @@
 
 ## 核心能力与内置 MCP 工具
 
-安装并启用插件后，Antigravity 会自动加载内置技能 `computer-use` 与纯 Rust 原生本地 Stdio MCP 服务 `computer-use`（共 **18 个工具** + **侧边栏可视化控制台**）：
+安装并启用插件后，Antigravity 会自动加载内置技能 `computer-use` 与纯 Rust 原生本地 Stdio MCP 服务 `computer-use`（共 **20 个工具** + **侧边栏可视化控制台**）：
 
 | 工具名 | 作用说明 |
 | :--- | :--- |
@@ -102,15 +102,20 @@
 | `desktop_act` | **状态化精准语义操控**：基于 `element_token` / `snapshot_id` / `capture_id` 执行防过期漂移的 `click`、`double_click`、`set_value`、`focus`、`toggle`、`select`，并自动执行动作后回读校验 |
 | `desktop_browser` | **纯 Rust 环回 CDP 浏览器直控**：零外部依赖直连本机 `127.0.0.1` Chrome/Edge/Brave/Electron 调试端口（`targets`/`inspect`/`navigate`/`click`/`set_value`/`eval`），支持显式授权与原生窗口唯一绑定 |
 | `desktop_wait_text` | **零图像 Token** 本地轮询等待指定文字出现（如 `"已完成\|失败"`） |
-| `desktop_screenshot` | 按需截取整个桌面、区域或后台单窗口（Windows 支持 PrintWindow 黑屏自动切换 D3D11 WGC），返回 `capture_id` 防漂移令牌，支持 `annotate_som=true`、`annotate_grid=true` 与 `skip_if_unchanged=true` |
-| `desktop_draw` | **设计师画板/白板绘图**：无弧度多点连续笔触、Catmull-Rom 平滑曲线、矩形/圆角矩形/圆/椭圆/箭头，及带修饰键（`Shift`/`Alt`/`Space`）的矢量框选拖拽 |
-| `desktop_batch` | **一轮多步编排**：通过声明式 JSON 数组一次连续执行多个桌面动作、画板绘制或跨 App 协同步骤 |
+| `desktop_screenshot` | 按需截取整个桌面、区域或后台单窗口（macOS 零落盘内存直出、Windows PrintWindow 黑屏自动切换 D3D11 WGC），默认输出高速 JPEG（`quality=80`/`max_width=1280`，可选无损 PNG），内置 256×160 Luma 帧门控与 `changed_rect`，返回 `capture_id` 并支持 `annotate_som=true`、`annotate_grid=true` 与 `skip_if_unchanged=true` |
+| `desktop_annotate` | **Z 轴非侵入引导批注（教学/引导模式）**：在目标窗口 Z 轴正上方绘制高亮框、圆圈、指示点、箭头或卡片提示，自动跟随窗口移动，按一次 `Esc` 即可清除 |
+| `desktop_routine` | **无坐标语义宏（`{{param}}` 参数化）**：将高频多步桌面流程保存为无坐标语义 Routine，单次调用即可本地零思考连续回放 |
+| `desktop_draw` | **设计师画板/白板绘图**：无弧度多点连续笔触、Catmull-Rom 平滑曲线、矩形/圆角矩形/圆/椭圆/箭头，及带修饰键（`Shift`/`Alt`/`Space`）的矢量框选拖拽（中断自动回滚防拖坏画布） |
+| `desktop_batch` | **自适应微决策一轮多步编排**：通过声明式 JSON 数组一次连续执行多步动作，支持 `if_text`/`unless_text` 条件守卫、`optional`/`on_error` 容错、`wait_appear_ms` 自动等待、`set_field` 填表及动作融合 `ui_delta` 返回 |
 | `desktop_exec` | **纯 Rust 内嵌 Rhai 脚本沙箱**：持久会话（`session_id`）保留变量与多应用句柄（`app()`、`click_text()`、`draw_path()`、`screenshot_grid()`、`display()` 等），零 Python 依赖 |
 | `desktop_close_session` | 关闭并清理指定的持久桌面会话与悬浮控制层 |
 | `desktop_dashboard` | **内置可视化控制台面板**（可在 Antigravity 侧边栏与右侧 `+` 菜单直接打开）：查看版本/权限/HUD 状态，点击 **「检查更新 / 一键升级」** 热更新插件 |
 | `desktop_update` | 查询最新 GitHub Release（`action="check"`）或执行纯 Rust 零依赖一键热升级（`action="upgrade"`） |
 
 ### 关键特性
+- **全链路极速提速引擎与自绘控件原语（`v2.7.0` 新增）**：修复 macOS `layer=3..23` 浮动/模态子窗口漏检，动作返回 `ui_delta` 自动穿透新弹窗并附带 **`active_modal`**（含独立 `window_id`、实时 `el_X_Y` 令牌与 `ocr_preview`）；`desktop_screenshot` / `desktop_batch` / Rhai 新增窗口逻辑 **`crop` 局部 1:1 ROI 裁剪（支持偏移网格标尺）+ `include_ocr` / `ocr_region` 同轮行内 OCR**，彻底消灭截屏落盘二次 `read_file` 回合税；新增 O(W×H) 像素帧差悬停按钮自动捕获 **`hover_click_emerging`**、本地闭环滚屏找字 **`scroll_until_text`** 与自适应 **`wait_settled`**；内置 **`desktop-operator`** 快车道子代理与剪映专业版实战速查卡。
+- **极速零外置模型闭环与低延迟执行引擎（`v2.6.0` 新增）**：高频写动作（`desktop_open_app`、`desktop_menu`、`desktop_click_text`、`desktop_act`、`desktop_batch`）默认融合返回轻量 **`ui_delta`** 控件快照增量，直接省去二次 `inspect_ui` 往返；`desktop_batch` 支持 `if_text`/`unless_text` 条件分支、`optional` 容错与 `wait_appear_ms` 自适应等待；新增无坐标语义宏 **`desktop_routine`**、macOS 零落盘内存截屏、默认高速 JPEG + 256×160 Luma 帧门控与自适应 settle 轮询；内置 `SKILL.md` 指导对 4 步以上探索任务自动委派低延迟 Flash 子代理快车道，彻底告别每步长思考卡顿。
+- **Z 轴非侵入引导批注 & 企业级本地安全防线（`v2.6.0` 新增）**：新增 **`desktop_annotate`** 在窗口 Z 轴正上方绘制随窗口平移的引导框/圆圈/箭头/卡片（按一次 `Esc` 清除）；底层硬屏蔽 macOS `AXSecureTextField` 与 Windows `UIA_IsPassword` 密码框子树、自动脱敏密钥日志、拦截终端混淆危险命令与不可逆高危点击（`confirmation_required`）、校验 PID+启动时间戳防进程复用（`process_recycled`）、支持 macOS Carbon TIS / Windows `VkKeyScanExW` 动态国际键盘布局，并新增 **1 秒内双击 `Esc` 全局急停** 与异常拖拽原点回滚保护。
 - **插件内置可视化控制台与一键热升级**：基于 Antigravity 原生 MCP App（`ui://computer-use/dashboard.html`），可在左侧边栏、右侧 `+` 面板或对话中直接打开 **Computer Use 控制台**，实时查看版本、权限与 HUD 状态，一键点击 **「检查更新 / 一键升级」** 自动下载、验签、原子热替换并重载引擎（亦支持 `computer-use cli update`）。
 - **100% 纯 Rust 零环境依赖**：单一原生可执行程序同时承担 MCP Server、原生 60 FPS HUD 守护进程与 CLI，启动毫秒级、内存极低，彻底消除 Python 版本冲突、`.venv` 损坏与依赖安装失败问题。
 - **免截图零图语义定位（提速 5~15×、省 80%~95% Token）**：直连系统原生无障碍 API（macOS `AXUIElement` + 自动 `AXManualAccessibility`/`AXEnhancedUserInterface` 唤醒 Electron/Chromium/CEF 进程与后台 `AXWebArea` 脏树刷新；Windows 原生 COM `UI Automation (UIA)` 批量缓存扫描 + `PrintWindow`/D3D11 `Windows Graphics Capture (WGC)` 自动兜底）+ 系统原生离线中英文 OCR（macOS Apple `Vision.framework` / Windows WinRT `OcrEngine`）+ 纯 Rust 粗到精 ZNCC 图标模板匹配与 Set-of-Marks `[1][2]` 标注。
@@ -120,7 +125,7 @@
 - **零物理鼠标抢占 & 后台无干扰直控**：默认不移动用户的真实物理鼠标、不抢前台窗口焦点、也不覆盖系统剪贴板（后台启动 `open -g -a` / `start /min`），您在看网页、写代码或聊微信时，AI 可在后台静默操控目标应用。
 - **窗口内限定模拟鼠标 + 精准 Z 轴层级跟随**：每个受控 App 拥有独立的窗口内 60 FPS 平滑模拟 AI 光标（严格裁剪在对应 App 窗口内部）、发光高亮边框与左上角 `● 正在控制 · <应用名>` 胶囊标识；悬浮层绑定在目标窗口正上方（macOS `NSNormalWindowLevel` + `orderWindow:relativeTo:` / Windows 非置顶 `SetWindowPos`），当您用其他窗口盖住受控 App 时，光框、模拟鼠标与胶囊自然被压在底层，绝不漂浮遮挡前台应用。
 - **多 App 同时协同控制 & 系统级截屏隔离**：支持多个应用同时协同操控并展示彩色协同徽标（`● 协同控制 [1/2] · ...`）；悬浮层自动从截屏中隔离（macOS `NSWindowSharingNone` / Windows `WDA_EXCLUDEFROMCAPTURE`）。
-- **物理急停保护**：无论前台还是后台操控期间，只要将您的物理鼠标移至屏幕左上角 `(0, 0)` 即可随时立即中断。
+- **物理与快捷键双重急停保护**：无论前台还是后台操控期间，**1 秒内连续双击 `Esc`** 或将物理鼠标移至屏幕左上角 `(0, 0)` 均可随时立即中断自动化（按一次 `Esc` 仅清除引导批注）。
 
 ---
 

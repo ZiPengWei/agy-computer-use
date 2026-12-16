@@ -3,6 +3,7 @@ pub mod hud;
 pub mod ocr;
 pub mod skylight;
 
+use std::ffi::c_void;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,11 +18,137 @@ use objc::{class, msg_send, sel, sel_impl};
 use crate::macos::ax::{
     cfstr, kCFBooleanTrue, nsstring_from_str, nsstring_to_string, AXIsProcessTrusted,
     AXIsProcessTrustedWithOptions, AutoReleasePool, CFRelease, CGDisplayPixelsHigh,
-    CGDisplayPixelsWide, CGEventCreate, CGEventGetLocation, CGMainDisplayID,
-    CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess,
+    CGDisplayPixelsWide, CGEventCreate, CGEventGetLocation, CGMainDisplayID, CGPoint,
+    CGPreflightScreenCaptureAccess, CGRect, CGRequestScreenCaptureAccess, CGSize,
 };
 use crate::types::{expand_app_aliases, ActiveApp, Bounds, Permissions, Point, ShellOutput};
 use crate::vision_tools::load_rgba_from_path;
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    static CGRectNull: CGRect;
+    fn CGImageGetWidth(image: *mut c_void) -> usize;
+    fn CGImageGetHeight(image: *mut c_void) -> usize;
+    fn CGImageRelease(image: *mut c_void);
+    fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+    fn CGColorSpaceRelease(space: *mut c_void);
+    fn CGBitmapContextCreate(
+        data: *mut c_void,
+        width: usize,
+        height: usize,
+        bits_per_component: usize,
+        bytes_per_row: usize,
+        space: *mut c_void,
+        bitmap_info: u32,
+    ) -> *mut c_void;
+    fn CGContextDrawImage(ctx: *mut c_void, rect: CGRect, image: *mut c_void);
+    fn CGContextRelease(ctx: *mut c_void);
+}
+
+type CGWindowListCreateImageFn = unsafe extern "C" fn(CGRect, u32, u32, u32) -> *mut c_void;
+
+fn cg_window_list_create_image_fn() -> Option<CGWindowListCreateImageFn> {
+    static SYM: OnceLock<Option<CGWindowListCreateImageFn>> = OnceLock::new();
+    *SYM.get_or_init(|| unsafe {
+        let p = libc::dlsym(
+            libc::RTLD_DEFAULT,
+            b"CGWindowListCreateImage\0".as_ptr() as *const libc::c_char,
+        );
+        if p.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute_copy::<*mut c_void, CGWindowListCreateImageFn>(&p))
+        }
+    })
+}
+
+// kCGImageAlphaPremultipliedLast (1) | kCGBitmapByteOrder32Big (4 << 12 = 16384) => RGBA8 (16385)
+const BITMAP_INFO_RGBA: u32 = 1 | (4 << 12);
+
+/// Fast zero-disk, zero-subprocess in-memory capture via CoreGraphics (`~10-20ms`).
+/// Returns `None` if Screen Recording is unavailable or image is empty, allowing clean fallback.
+fn capture_cg_window_list(
+    list_opt: u32,
+    window_id: u32,
+    region: Option<Bounds>,
+    img_opt: u32,
+) -> Option<RgbaImage> {
+    let create_img = cg_window_list_create_image_fn()?;
+    unsafe {
+        let rect = match region {
+            Some(r) if r.width > 0 && r.height > 0 => CGRect {
+                origin: CGPoint {
+                    x: r.x as f64,
+                    y: r.y as f64,
+                },
+                size: CGSize {
+                    width: r.width as f64,
+                    height: r.height as f64,
+                },
+            },
+            _ => CGRectNull,
+        };
+        let cg_img = create_img(rect, list_opt, window_id, img_opt);
+        if cg_img.is_null() {
+            return None;
+        }
+        let w = CGImageGetWidth(cg_img);
+        let h = CGImageGetHeight(cg_img);
+        if w <= 1 || h <= 1 || w > 16384 || h > 16384 {
+            CGImageRelease(cg_img);
+            return None;
+        }
+        let bytes_per_row = w * 4;
+        let mut buf = vec![0u8; bytes_per_row * h];
+        let cs = CGColorSpaceCreateDeviceRGB();
+        if cs.is_null() {
+            CGImageRelease(cg_img);
+            return None;
+        }
+        let ctx = CGBitmapContextCreate(
+            buf.as_mut_ptr() as *mut c_void,
+            w,
+            h,
+            8,
+            bytes_per_row,
+            cs,
+            BITMAP_INFO_RGBA,
+        );
+        CGColorSpaceRelease(cs);
+        if ctx.is_null() {
+            CGImageRelease(cg_img);
+            return None;
+        }
+        CGContextDrawImage(
+            ctx,
+            CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize {
+                    width: w as f64,
+                    height: h as f64,
+                },
+            },
+            cg_img,
+        );
+        CGContextRelease(ctx);
+        CGImageRelease(cg_img);
+        // Un-premultiply non-opaque pixels for exact RGBA fidelity (opaque pixels stay untouched).
+        for px in buf.chunks_exact_mut(4) {
+            let a = px[3];
+            if a > 0 && a < 255 {
+                let af = a as u32;
+                px[0] = (((px[0] as u32) * 255) / af).min(255) as u8;
+                px[1] = (((px[1] as u32) * 255) / af).min(255) as u8;
+                px[2] = (((px[2] as u32) * 255) / af).min(255) as u8;
+            }
+        }
+        RgbaImage::from_raw(w as u32, h as u32, buf)
+    }
+}
+
+pub fn process_start_stamp(pid: u32) -> Option<(u64, u64)> {
+    ax::process_start_stamp(pid)
+}
 
 pub fn check_permissions(prompt: bool) -> Permissions {
     let mut screen_ok = unsafe { CGPreflightScreenCaptureAccess() };
@@ -83,6 +210,10 @@ fn temp_png_path(prefix: &str) -> std::path::PathBuf {
 }
 
 pub fn screenshot(region: Option<Bounds>) -> Result<RgbaImage, String> {
+    // Fast in-memory CoreGraphics capture (kCGWindowListOptionOnScreenOnly = 1)
+    if let Some(img) = capture_cg_window_list(1, 0, region, 0) {
+        return Ok(img);
+    }
     let tmp = temp_png_path("cua_mac_shot");
     let mut cmd = Command::new("/usr/sbin/screencapture");
     cmd.args(["-x", "-t", "png"]);
@@ -105,6 +236,13 @@ pub fn screenshot(region: Option<Bounds>) -> Result<RgbaImage, String> {
 }
 
 pub fn screenshot_window(window_id: u64) -> Result<RgbaImage, String> {
+    // Fast in-memory single-window capture (kCGWindowListOptionIncludingWindow = 8,
+    // kCGWindowImageBoundsIgnoreFraming = 1) — zero subprocess, zero disk I/O.
+    if window_id > 0 {
+        if let Some(img) = capture_cg_window_list(8, window_id as u32, None, 1) {
+            return Ok(img);
+        }
+    }
     let tmp = temp_png_path("cua_mac_win");
     let out = Command::new("/usr/sbin/screencapture")
         .args(["-x", "-o", "-l", &window_id.to_string()])
@@ -484,5 +622,100 @@ pub fn set_clipboard_text(text: &str) {
         let ns_txt = nsstring_from_str(text);
         let ns_type = nsstring_from_str("public.utf8-plain-text");
         let _: objc::runtime::BOOL = msg_send![pb, setString: ns_txt forType: ns_type];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGDataProviderCreateWithData(
+            info: *mut c_void,
+            data: *const c_void,
+            size: usize,
+            release_data: *const c_void,
+        ) -> *mut c_void;
+        fn CGDataProviderRelease(provider: *mut c_void);
+        fn CGImageCreate(
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bits_per_pixel: usize,
+            bytes_per_row: usize,
+            space: *mut c_void,
+            bitmap_info: u32,
+            provider: *mut c_void,
+            decode: *const f64,
+            should_interpolate: bool,
+            intent: i32,
+        ) -> *mut c_void;
+    }
+
+    #[test]
+    fn cg_bitmap_context_rgba_preserves_rgb_channels_and_dark_pixels() {
+        let src: [u8; 4] = [28, 140, 220, 255];
+        let mut out = [0u8; 4];
+        unsafe {
+            let cs = CGColorSpaceCreateDeviceRGB();
+            assert!(!cs.is_null());
+            let prov = CGDataProviderCreateWithData(
+                ptr::null_mut(),
+                src.as_ptr() as *const c_void,
+                src.len(),
+                ptr::null(),
+            );
+            assert!(!prov.is_null());
+            let cg_img = CGImageCreate(
+                1,
+                1,
+                8,
+                32,
+                4,
+                cs,
+                BITMAP_INFO_RGBA,
+                prov,
+                ptr::null(),
+                false,
+                0,
+            );
+            CGDataProviderRelease(prov);
+            assert!(!cg_img.is_null());
+
+            let ctx = CGBitmapContextCreate(
+                out.as_mut_ptr() as *mut c_void,
+                1,
+                1,
+                8,
+                4,
+                cs,
+                BITMAP_INFO_RGBA,
+            );
+            CGColorSpaceRelease(cs);
+            assert!(!ctx.is_null());
+            CGContextDrawImage(
+                ctx,
+                CGRect {
+                    origin: CGPoint { x: 0.0, y: 0.0 },
+                    size: CGSize {
+                        width: 1.0,
+                        height: 1.0,
+                    },
+                },
+                cg_img,
+            );
+            CGContextRelease(ctx);
+            CGImageRelease(cg_img);
+        }
+        // Mirror un-premultiply step from capture_cg_window_list
+        let a = out[3];
+        if a > 0 && a < 255 {
+            let af = a as u32;
+            out[0] = (((out[0] as u32) * 255) / af).min(255) as u8;
+            out[1] = (((out[1] as u32) * 255) / af).min(255) as u8;
+            out[2] = (((out[2] as u32) * 255) / af).min(255) as u8;
+        }
+        assert_eq!(out, src);
     }
 }

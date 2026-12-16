@@ -30,8 +30,10 @@ if [ -f "$SRC_ROOT/assets/banner.png" ]; then
   cp "$SRC_ROOT/assets/banner.png" "$STAGE_DIR/assets/banner.png"
 fi
 
-for subdir in docs scripts skills; do
-  cp -R "$SRC_ROOT/$subdir" "$STAGE_DIR/$subdir"
+for subdir in agents docs scripts skills; do
+  if [ -d "$SRC_ROOT/$subdir" ]; then
+    cp -R "$SRC_ROOT/$subdir" "$STAGE_DIR/$subdir"
+  fi
 done
 
 if [ -d "$SRC_ROOT/bin" ]; then

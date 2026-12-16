@@ -198,6 +198,58 @@ extern "system" {
     fn GetWindowDC(hwnd: HWND) -> HDC;
     fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
     fn PrintWindow(hwnd: HWND, hdc_blt: HDC, n_flags: u32) -> i32;
+    fn GetKeyboardLayout(id_thread: u32) -> isize;
+    fn VkKeyScanExW(ch: u16, dwhkl: isize) -> i16;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FILETIME {
+    dw_low_date_time: u32,
+    dw_high_date_time: u32,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+    fn GetExitCodeProcess(handle: isize, exit_code: *mut u32) -> i32;
+    fn GetProcessTimes(
+        handle: isize,
+        creation_time: *mut FILETIME,
+        exit_time: *mut FILETIME,
+        kernel_time: *mut FILETIME,
+        user_time: *mut FILETIME,
+    ) -> i32;
+    fn CloseHandle(handle: isize) -> i32;
+}
+
+/// Read the immutable `(creation_high, creation_low)` FILETIME stamp for a live Windows process.
+/// Returns `None` if the process has exited or cannot be queried, preventing PID-reuse aliasing.
+pub fn process_start_stamp(pid: u32) -> Option<(u64, u64)> {
+    if pid == 0 {
+        return None;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h == 0 {
+            return None;
+        }
+        let mut code: u32 = 0;
+        let alive = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE;
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let got_times = alive && GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user) != 0;
+        CloseHandle(h);
+        if got_times {
+            Some((creation.dw_high_date_time as u64, creation.dw_low_date_time as u64))
+        } else {
+            None
+        }
+    }
 }
 
 #[link(name = "gdi32")]
@@ -864,12 +916,13 @@ pub fn post_click_in_window_ex(
 ) -> Result<(), String> {
     if use_physical {
         let (dn, up) = phys_btn_flags(button)?;
+        let tag = crate::safety::CUA_EVENT_TAG as usize;
         unsafe {
             SetCursorPos(gx.round() as i32, gy.round() as i32);
             for i in 0..clicks.max(1) {
-                mouse_event(dn, 0, 0, 0, 0);
+                mouse_event(dn, 0, 0, 0, tag);
                 thread::sleep(Duration::from_millis(20));
-                mouse_event(up, 0, 0, 0, 0);
+                mouse_event(up, 0, 0, 0, tag);
                 if i + 1 < clicks {
                     thread::sleep(Duration::from_millis(interval_ms));
                 }
@@ -926,7 +979,13 @@ pub fn post_mouse_down_up(
         let (dn, up) = phys_btn_flags(button)?;
         unsafe {
             SetCursorPos(gx.round() as i32, gy.round() as i32);
-            mouse_event(if down { dn } else { up }, 0, 0, 0, 0);
+            mouse_event(
+                if down { dn } else { up },
+                0,
+                0,
+                0,
+                crate::safety::CUA_EVENT_TAG as usize,
+            );
         }
         return Ok(());
     }
@@ -957,12 +1016,13 @@ pub fn post_scroll_in_window(
     use_physical: bool,
 ) -> Result<(), String> {
     if use_physical {
+        let tag = crate::safety::CUA_EVENT_TAG as usize;
         unsafe {
             if clicks != 0 {
-                mouse_event(MOUSEEVENTF_WHEEL, 0, 0, (clicks * 120) as u32, 0);
+                mouse_event(MOUSEEVENTF_WHEEL, 0, 0, (clicks * 120) as u32, tag);
             }
             if horizontal != 0 {
-                mouse_event(MOUSEEVENTF_HWHEEL, 0, 0, (horizontal * 120) as u32, 0);
+                mouse_event(MOUSEEVENTF_HWHEEL, 0, 0, (horizontal * 120) as u32, tag);
             }
         }
         return Ok(());
@@ -986,19 +1046,59 @@ pub fn post_scroll_in_window(
     Ok(())
 }
 
+/// Resolve a key name to `(vk, shift_state_bits)` using the target window thread's active
+/// keyboard layout via `VkKeyScanExW` for single-character keys (AZERTY/QWERTZ/ISO aware),
+/// falling back cleanly to `vk_for_name`.
+pub fn resolve_vk_stroke(window_id: u64, key: &str) -> Result<(u8, u8), String> {
+    let trimmed = key.trim();
+    let mut chars = trimmed.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next()) {
+        if ch.is_ascii() && (ch as u32) > 0x20 {
+            let hkl = unsafe {
+                let tid = if window_id > 0 {
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(window_id as HWND, &mut pid)
+                } else {
+                    0
+                };
+                let layout = GetKeyboardLayout(tid);
+                if layout != 0 {
+                    layout
+                } else {
+                    GetKeyboardLayout(0)
+                }
+            };
+            let scan = unsafe { VkKeyScanExW(ch as u16, hkl) };
+            if scan != -1 {
+                let vk = (scan & 0xFF) as u8;
+                let shift_bits = ((scan >> 8) & 0xFF) as u8;
+                if vk != 0 && vk != 0xFF {
+                    return Ok((vk, shift_bits));
+                }
+            }
+        }
+    }
+    vk_for_name(trimmed).map(|vk| (vk, 0))
+}
+
 pub fn post_key_hold(
     window_id: u64,
     key: &str,
     down: bool,
     use_physical: bool,
 ) -> Result<(), String> {
-    let vk = vk_for_name(key)?;
+    let (vk, _) = resolve_vk_stroke(window_id, key)?;
     if !use_physical && window_id == 0 {
         return Err("No target application window resolved (window_id=0); specify 'app' so the physical keyboard is never hijacked.".into());
     }
     unsafe {
         if use_physical {
-            keybd_event(vk, 0, if down { 0 } else { KEYEVENTF_KEYUP }, 0);
+            keybd_event(
+                vk,
+                0,
+                if down { 0 } else { KEYEVENTF_KEYUP },
+                crate::safety::CUA_EVENT_TAG as usize,
+            );
         } else {
             PostMessageW(
                 window_id as HWND,
@@ -1071,16 +1171,38 @@ pub fn post_key_press(
     if !use_physical {
         uia::check_uipi_for_window(window_id)?;
     }
-    let vk = vk_for_name(key)?;
+    let (vk, shift_bits) = resolve_vk_stroke(window_id, key)?;
+    let tag = crate::safety::CUA_EVENT_TAG as usize;
+    let need_shift = use_physical && (shift_bits & 0x01) != 0;
+    let need_ctrl = use_physical && (shift_bits & 0x02) != 0;
+    let need_alt = use_physical && (shift_bits & 0x04) != 0;
     for i in 0..presses.max(1) {
         unsafe {
             if use_physical {
-                keybd_event(vk, 0, 0, 0);
-                thread::sleep(Duration::from_millis(20));
-                keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
+                if need_shift {
+                    keybd_event(0x10, 0, 0, tag);
+                }
+                if need_ctrl {
+                    keybd_event(0x11, 0, 0, tag);
+                }
+                if need_alt {
+                    keybd_event(0x12, 0, 0, tag);
+                }
+                keybd_event(vk, 0, 0, tag);
+                thread::sleep(Duration::from_millis(16));
+                keybd_event(vk, 0, KEYEVENTF_KEYUP, tag);
+                if need_alt {
+                    keybd_event(0x12, 0, KEYEVENTF_KEYUP, tag);
+                }
+                if need_ctrl {
+                    keybd_event(0x11, 0, KEYEVENTF_KEYUP, tag);
+                }
+                if need_shift {
+                    keybd_event(0x10, 0, KEYEVENTF_KEYUP, tag);
+                }
             } else {
                 PostMessageW(window_id as HWND, WM_KEYDOWN, vk as WPARAM, 0);
-                thread::sleep(Duration::from_millis(20));
+                thread::sleep(Duration::from_millis(16));
                 PostMessageW(window_id as HWND, WM_KEYUP, vk as WPARAM, 0);
             }
         }
@@ -1100,30 +1222,33 @@ pub fn post_hotkey(window_id: u64, keys: &[String], use_physical: bool) -> Resul
     }
     let mut vks = Vec::with_capacity(keys.len());
     for k in keys {
-        vks.push(vk_for_name(k)?);
+        let (vk, _) = resolve_vk_stroke(window_id, k)?;
+        vks.push(vk);
     }
+    let tag = crate::safety::CUA_EVENT_TAG as usize;
     unsafe {
         for &vk in &vks {
             if use_physical {
-                keybd_event(vk, 0, 0, 0);
+                keybd_event(vk, 0, 0, tag);
             } else {
                 PostMessageW(window_id as HWND, WM_KEYDOWN, vk as WPARAM, 0);
             }
-            thread::sleep(Duration::from_millis(15));
+            thread::sleep(Duration::from_millis(12));
         }
         for &vk in vks.iter().rev() {
             if use_physical {
-                keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
+                keybd_event(vk, 0, KEYEVENTF_KEYUP, tag);
             } else {
                 PostMessageW(window_id as HWND, WM_KEYUP, vk as WPARAM, 0);
             }
-            thread::sleep(Duration::from_millis(15));
+            thread::sleep(Duration::from_millis(12));
         }
     }
     Ok(())
 }
 
 fn send_physical_unicode_unit(unit: u16) {
+    let tag = crate::safety::CUA_EVENT_TAG as usize;
     let inputs = [
         INPUT {
             r#type: INPUT_KEYBOARD,
@@ -1133,7 +1258,7 @@ fn send_physical_unicode_unit(unit: u16) {
                     w_scan: unit,
                     dw_flags: KEYEVENTF_UNICODE,
                     time: 0,
-                    dw_extra_info: 0,
+                    dw_extra_info: tag,
                 },
             },
         },
@@ -1145,7 +1270,7 @@ fn send_physical_unicode_unit(unit: u16) {
                     w_scan: unit,
                     dw_flags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
                     time: 0,
-                    dw_extra_info: 0,
+                    dw_extra_info: tag,
                 },
             },
         },

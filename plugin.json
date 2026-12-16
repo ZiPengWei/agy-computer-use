@@ -1,8 +1,8 @@
 {
   "name": "computer-use",
   "displayName": "Computer Use",
-  "version": "2.5.2",
-  "description": "跨平台（macOS / Windows）纯 Rust 零依赖极速省 Token & 后台无抢占桌面直控插件：支持 Electron/Chromium 动态 AX 唤醒、Windows 原生 COM UIA + WGC 后台截图与 UIPI 检测、状态化 snapshot/element/capture 防漂移令牌（desktop_act）、纯 Rust 环回 CDP 浏览器语义直控（desktop_browser）、YAML/JSON 参数级安全策略沙盒、系统文件框一键直通（desktop_file_dialog）、原生顶部菜单栏（desktop_menu）、画板绘图与可视化控制台热升级。",
+  "version": "2.7.0",
+  "description": "跨平台（macOS / Windows）纯 Rust 零依赖极速省 Token & 后台无抢占桌面直控插件：支持同进程浮动弹窗自动穿透（ui_delta.active_modal）、局部 ROI 1:1 截屏与行内 OCR（消灭截屏二次 read_file 税）、悬停浮现按钮帧差定位（hover_click_emerging）、本地闭环滚屏找字（scroll_until_text）、自适应稳定等待（wait_settled）、自适应微决策 desktop_batch、无坐标语义宏 desktop_routine、Z 轴引导批注 desktop_annotate、快车道子代理与软件速查卡、密码框底层强屏蔽、双击 Esc 全局急停与可视化控制台热升级。",
   "logo": "assets/logo.png",
   "homepage": "https://github.com/ZiPengWei/agy-computer-use",
   "repository": "https://github.com/ZiPengWei/agy-computer-use",

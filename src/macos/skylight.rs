@@ -251,10 +251,10 @@ pub fn prime_window_key_without_raise(
     let mut ok = true;
     if let Some(cur) = current_key_wid.filter(|&c| c != target_wid) {
         ok &= send(&focus_record(cur, 0x02));
-        thread::sleep(Duration::from_millis(45));
+        thread::sleep(Duration::from_millis(12));
     }
     ok &= send(&focus_record(target_wid, 0x01));
-    thread::sleep(Duration::from_millis(45));
+    thread::sleep(Duration::from_millis(12));
     ok &= send(&make_key_window_record(target_wid, 0x01));
     ok &= send(&make_key_window_record(target_wid, 0x02));
     ok

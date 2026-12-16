@@ -3,7 +3,7 @@ use std::net::UdpSocket;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -62,6 +62,101 @@ pub fn hud_state_path() -> PathBuf {
 
 pub fn hud_log_path() -> PathBuf {
     plugin_root().join(".runtime").join("hud_daemon.log")
+}
+
+pub fn killswitch_path() -> PathBuf {
+    plugin_root().join(".runtime").join("killswitch.json")
+}
+
+pub fn current_epoch_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct KillSwitchFile {
+    triggered_epoch_ms: u128,
+    reason: String,
+    #[serde(default)]
+    consumed: bool,
+}
+
+/// Record a user-triggered global emergency stop (e.g., double-Esc within 1 second).
+pub fn record_emergency_stop(reason: &str) {
+    let path = killswitch_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let rec = KillSwitchFile {
+        triggered_epoch_ms: current_epoch_ms(),
+        reason: reason.to_string(),
+        consumed: false,
+    };
+    if let Ok(txt) = serde_json::to_string(&rec) {
+        let _ = fs::write(&path, txt);
+    }
+}
+
+/// Check whether a global emergency stop occurred at or after `min_epoch_ms` and has not
+/// yet been consumed. Consumes the stamp once observed so future new user commands can proceed.
+pub fn check_and_consume_emergency_stop(min_epoch_ms: u128) -> Option<String> {
+    let path = killswitch_path();
+    let raw = fs::read_to_string(&path).ok()?;
+    let mut rec: KillSwitchFile = serde_json::from_str(&raw).ok()?;
+    if rec.consumed || rec.triggered_epoch_ms < min_epoch_ms {
+        return None;
+    }
+    rec.consumed = true;
+    if let Ok(txt) = serde_json::to_string(&rec) {
+        let _ = fs::write(&path, txt);
+    }
+    Some(rec.reason)
+}
+
+/// Visual teaching/guiding annotation rendered on the click-through Z-ordered HUD.
+/// Never injects mouse or keyboard input; cleared immediately when the user presses Esc.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HudAnnotationItem {
+    #[serde(default = "default_ann_shape")]
+    pub shape: String,
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+    #[serde(default)]
+    pub width: f64,
+    #[serde(default)]
+    pub height: f64,
+    #[serde(default = "default_ann_radius")]
+    pub radius: f64,
+    #[serde(default)]
+    pub to_x: f64,
+    #[serde(default)]
+    pub to_y: f64,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default = "default_ann_color")]
+    pub color: String,
+    #[serde(default = "default_ann_ttl")]
+    pub ttl_sec: f64,
+}
+
+fn default_ann_shape() -> String {
+    "highlight".to_string()
+}
+
+fn default_ann_radius() -> f64 {
+    26.0
+}
+
+fn default_ann_color() -> String {
+    "amber".to_string()
+}
+
+fn default_ann_ttl() -> f64 {
+    18.0
 }
 
 #[cfg(unix)]
@@ -336,6 +431,49 @@ impl HudClient {
         });
         attach_meta(&mut ev, app, None, bounds, window_id, pid);
         self.send(ev, true);
+    }
+
+    pub fn annotate(
+        &self,
+        app: Option<&str>,
+        bounds: Option<Bounds>,
+        window_id: Option<u64>,
+        pid: Option<u32>,
+        items: &[HudAnnotationItem],
+        replace: bool,
+    ) {
+        let mut ev = json!({
+            "type": "annotate",
+            "items": items,
+            "replace": replace,
+        });
+        attach_meta(
+            &mut ev,
+            app,
+            Some("导览标注 (按 Esc 清除)"),
+            bounds,
+            window_id,
+            pid,
+        );
+        self.send(ev, true);
+    }
+
+    pub fn clear_annotations(&self, app: Option<&str>, window_id: Option<u64>) {
+        if read_hud_state().is_none() {
+            return;
+        }
+        let mut ev = json!({ "type": "clear_annotations" });
+        if let Some(a) = app {
+            if !a.is_empty() {
+                ev["app"] = json!(a);
+            }
+        }
+        if let Some(w) = window_id {
+            if w > 0 {
+                ev["window_id"] = json!(w);
+            }
+        }
+        self.send(ev, false);
     }
 
     pub fn clear(&self, app: Option<&str>, window_id: Option<u64>) {

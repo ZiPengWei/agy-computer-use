@@ -149,7 +149,9 @@ pub fn check_batch_step(action: &str, step: &Value, default_app: Option<&str>) -
         "draw" | "draw_path" | "draw_shape" => "desktop_draw",
         "drag" | "drag_to" => "drag",
         "hover" => "move_to",
-        "act" | "click_element" | "set_value" => "desktop_act",
+        "act" | "click_element" | "set_value" | "set_field" => "desktop_act",
+        "annotate" | "clear_annotations" => "desktop_annotate",
+        "routine" => "desktop_routine",
         "browser" => "desktop_browser",
         other => other,
     };

@@ -48,9 +48,11 @@ if [ -f "$SRC_ROOT/assets/banner.png" ]; then
   cp "$SRC_ROOT/assets/banner.png" "$TARGET_DIR/assets/banner.png"
 fi
 
-for subdir in docs scripts skills; do
-  rm -rf "$TARGET_DIR/$subdir"
-  cp -R "$SRC_ROOT/$subdir" "$TARGET_DIR/$subdir"
+for subdir in agents docs scripts skills; do
+  if [ -d "$SRC_ROOT/$subdir" ]; then
+    rm -rf "$TARGET_DIR/$subdir"
+    cp -R "$SRC_ROOT/$subdir" "$TARGET_DIR/$subdir"
+  fi
 done
 
 chmod +x "$TARGET_DIR/scripts/run-mcp.sh" "$TARGET_DIR/scripts/run-cli.sh"
@@ -123,5 +125,5 @@ if [ -n "${ANTIGRAVITY_CSRF_TOKEN:-}" ] && command -v curl >/dev/null 2>&1; then
     >/dev/null 2>&1 && printf '%s\n' "Refreshed live Antigravity MCP server (computer-use_computer-use)." || true
 fi
 
-printf '%s\n' "Installed Antigravity plugin (Pure Rust v2.5.2, zero Python required) to: $TARGET_DIR"
+printf '%s\n' "Installed Antigravity plugin (Pure Rust v2.7.0, zero Python required) to: $TARGET_DIR"
 printf '%s\n' "Native binary: $TARGET_BIN"

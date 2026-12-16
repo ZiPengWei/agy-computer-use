@@ -46,10 +46,13 @@ if (Test-Path (Join-Path $SrcRoot "assets\banner.png")) {
     Copy-Item -Force (Join-Path $SrcRoot "assets\banner.png") (Join-Path $TargetDir "assets\banner.png")
 }
 
-foreach ($subdir in @("docs", "scripts", "skills")) {
-    $dst = Join-Path $TargetDir $subdir
-    if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
-    Copy-Item -Recurse -Force (Join-Path $SrcRoot $subdir) $dst
+foreach ($subdir in @("agents", "docs", "scripts", "skills")) {
+    $srcSub = Join-Path $SrcRoot $subdir
+    if (Test-Path $srcSub) {
+        $dst = Join-Path $TargetDir $subdir
+        if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
+        Copy-Item -Recurse -Force $srcSub $dst
+    }
 }
 
 # 3-tier zero-environment binary resolution
@@ -113,5 +116,5 @@ foreach ($legacy in @($OldPluginDir, $OldSkillDir)) {
     }
 }
 
-Write-Host "Installed Antigravity plugin (Pure Rust v2.5.2, zero Python required) to: $TargetDir"
+Write-Host "Installed Antigravity plugin (Pure Rust v2.7.0, zero Python required) to: $TargetDir"
 Write-Host "Native binary: $TargetBin"

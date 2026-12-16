@@ -17,6 +17,7 @@ pub struct UiSnapshot {
     pub seq: u64,
     pub window_id: u64,
     pub pid: u32,
+    pub pid_start_stamp: Option<(u64, u64)>,
     pub owner: String,
     pub title: String,
     pub window_bounds: Bounds,
@@ -38,6 +39,7 @@ pub enum CaptureScope {
     Window {
         window_id: u64,
         pid: u32,
+        pid_start_stamp: Option<(u64, u64)>,
         owner: String,
         bounds: Bounds,
     },
@@ -125,9 +127,19 @@ impl SnapshotStore {
 
     /// Register a fresh UI tree snapshot for `win`, tagging every element with a
     /// deterministic `el_<seq>_<id>` token. Returns `(snapshot_id, tree_revision_hex)`.
+    #[allow(dead_code)]
     pub fn record_snapshot(
         &self,
         win: &WindowInfo,
+        elements: &mut [UiElement],
+    ) -> (String, String) {
+        self.record_snapshot_with_stamp(win, None, elements)
+    }
+
+    pub fn record_snapshot_with_stamp(
+        &self,
+        win: &WindowInfo,
+        pid_start_stamp: Option<(u64, u64)>,
         elements: &mut [UiElement],
     ) -> (String, String) {
         let rev = compute_tree_revision(elements);
@@ -146,6 +158,7 @@ impl SnapshotStore {
             seq,
             window_id: win.window_id,
             pid: win.pid,
+            pid_start_stamp,
             owner: win.owner.clone(),
             title: win.title.clone(),
             window_bounds: win.bounds,
@@ -168,12 +181,21 @@ impl SnapshotStore {
         guard.snapshots.get(snapshot_id.trim()).cloned()
     }
 
-    /// Validate that `snapshot_id` exists, belongs to `live_win`, and the window
-    /// has not resized beyond tolerance since the snapshot was captured.
+    /// Validate that `snapshot_id` exists, belongs to `live_win`, its process instance has not
+    /// exited/reused its PID, and the window has not resized beyond tolerance.
     pub fn validate_and_resolve_snapshot(
         &self,
         snapshot_id: &str,
         live_win: &WindowInfo,
+    ) -> Result<UiSnapshot, String> {
+        self.validate_and_resolve_snapshot_with_stamp(snapshot_id, live_win, None)
+    }
+
+    pub fn validate_and_resolve_snapshot_with_stamp(
+        &self,
+        snapshot_id: &str,
+        live_win: &WindowInfo,
+        live_stamp: Option<(u64, u64)>,
     ) -> Result<UiSnapshot, String> {
         let snap = self.get_snapshot(snapshot_id).ok_or_else(|| {
             refusal_err(
@@ -191,6 +213,20 @@ impl SnapshotStore {
                 ),
                 "Call desktop_inspect_ui on the target window to refresh snapshot_id",
             ));
+        }
+        if let Some(expected_stamp) = snap.pid_start_stamp {
+            if let Some(cur_stamp) = live_stamp {
+                if cur_stamp != expected_stamp {
+                    return Err(refusal_err(
+                        RefusalCode::ProcessRecycled,
+                        format!(
+                            "Process pid={} for snapshot \"{snapshot_id}\" exited or its PID was recycled",
+                            live_win.pid
+                        ),
+                        "Re-open or re-inspect target application to bind to the new process instance",
+                    ));
+                }
+            }
         }
         let dw = (live_win.bounds.width - snap.window_bounds.width).abs();
         let dh = (live_win.bounds.height - snap.window_bounds.height).abs();
@@ -214,10 +250,21 @@ impl SnapshotStore {
     /// Resolve an `element_token` (`el_<seq>_<id>`), rebasing its screen coordinates to
     /// `live_win` if the window merely moved without resizing, and rejecting if the window
     /// resized or if `fresh_elements` shows the element vanished.
+    #[allow(dead_code)]
     pub fn resolve_element_token(
         &self,
         token: &str,
         live_win_opt: Option<&WindowInfo>,
+        fresh_elements: Option<&[UiElement]>,
+    ) -> Result<(UiSnapshot, UiElement), String> {
+        self.resolve_element_token_with_stamp(token, live_win_opt, None, fresh_elements)
+    }
+
+    pub fn resolve_element_token_with_stamp(
+        &self,
+        token: &str,
+        live_win_opt: Option<&WindowInfo>,
+        live_stamp: Option<(u64, u64)>,
         fresh_elements: Option<&[UiElement]>,
     ) -> Result<(UiSnapshot, UiElement), String> {
         let (snap_id, el_id) = parse_element_token(token).ok_or_else(|| {
@@ -229,7 +276,7 @@ impl SnapshotStore {
         })?;
 
         let snap = if let Some(live_win) = live_win_opt {
-            self.validate_and_resolve_snapshot(&snap_id, live_win)?
+            self.validate_and_resolve_snapshot_with_stamp(&snap_id, live_win, live_stamp)?
         } else {
             self.get_snapshot(&snap_id).ok_or_else(|| {
                 refusal_err(
@@ -295,11 +342,22 @@ impl SnapshotStore {
         Ok((snap, el))
     }
 
+    #[allow(dead_code)]
     pub fn record_window_capture(&self, win: &WindowInfo, image_size: (u32, u32)) -> String {
+        self.record_window_capture_with_stamp(win, None, image_size)
+    }
+
+    pub fn record_window_capture_with_stamp(
+        &self,
+        win: &WindowInfo,
+        pid_start_stamp: Option<(u64, u64)>,
+        image_size: (u32, u32),
+    ) -> String {
         self.record_capture(
             CaptureScope::Window {
                 window_id: win.window_id,
                 pid: win.pid,
+                pid_start_stamp,
                 owner: win.owner.clone(),
                 bounds: win.bounds,
             },
@@ -351,11 +409,23 @@ impl SnapshotStore {
         guard.captures.get(capture_id.trim()).cloned()
     }
 
-    /// Validate that `capture_id` still matches the live target window geometry (or screen size).
+    /// Validate that `capture_id` still matches the live target window geometry (or screen size)
+    /// and process start stamp.
+    #[allow(dead_code)]
     pub fn validate_capture(
         &self,
         capture_id: &str,
         expected_window: Option<&WindowInfo>,
+        current_screen: (i32, i32),
+    ) -> Result<CaptureRecord, String> {
+        self.validate_capture_with_stamp(capture_id, expected_window, None, current_screen)
+    }
+
+    pub fn validate_capture_with_stamp(
+        &self,
+        capture_id: &str,
+        expected_window: Option<&WindowInfo>,
+        live_stamp: Option<(u64, u64)>,
         current_screen: (i32, i32),
     ) -> Result<CaptureRecord, String> {
         let rec = self.get_capture(capture_id).ok_or_else(|| {
@@ -369,6 +439,7 @@ impl SnapshotStore {
             CaptureScope::Window {
                 window_id,
                 pid,
+                pid_start_stamp,
                 owner,
                 bounds,
             } => {
@@ -390,6 +461,17 @@ impl SnapshotStore {
                         ),
                         "Take a fresh desktop_screenshot of the current target window",
                     ));
+                }
+                if let (Some(expected_st), Some(cur_st)) = (pid_start_stamp, live_stamp) {
+                    if *expected_st != cur_st {
+                        return Err(refusal_err(
+                            RefusalCode::ProcessRecycled,
+                            format!(
+                                "Process pid={pid} for capture \"{capture_id}\" exited or its PID was recycled"
+                            ),
+                            "Take a fresh desktop_screenshot of the new process window",
+                        ));
+                    }
                 }
                 let dw = (live.bounds.width - bounds.width).abs();
                 let dh = (live.bounds.height - bounds.height).abs();
@@ -552,5 +634,26 @@ mod tests {
         assert!(store
             .get_snapshot(&format!("snap_{}", MAX_SNAPSHOTS + 5))
             .is_some());
+    }
+
+    #[test]
+    fn snapshot_and_capture_refuse_when_pid_is_recycled() {
+        let store = SnapshotStore::new();
+        let win = sample_win(10, 10, 500, 400);
+        let mut els = vec![sample_el(1, "Button", "OK", 40, 40)];
+        let (sid, _) = store.record_snapshot_with_stamp(&win, Some((1000, 1)), &mut els);
+        assert!(store
+            .validate_and_resolve_snapshot_with_stamp(&sid, &win, Some((1000, 1)))
+            .is_ok());
+        let err = store
+            .validate_and_resolve_snapshot_with_stamp(&sid, &win, Some((1001, 99)))
+            .unwrap_err();
+        assert!(err.contains("[REFUSAL:process_recycled]"), "got: {err}");
+
+        let cid = store.record_window_capture_with_stamp(&win, Some((1000, 1)), (1000, 800));
+        let cerr = store
+            .validate_capture_with_stamp(&cid, Some(&win), Some((1001, 99)), (1920, 1080))
+            .unwrap_err();
+        assert!(cerr.contains("[REFUSAL:process_recycled]"), "got: {cerr}");
     }
 }

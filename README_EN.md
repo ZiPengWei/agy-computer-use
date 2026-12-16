@@ -3,7 +3,7 @@
   <h1>Computer Use</h1>
   <p><strong>Cross-Platform Pure-Rust Zero-Dependency Desktop Control Plugin for Antigravity</strong></p>
   <p>No Python · No Rust Required · No Browser Sandbox · Zero External API Keys · Native macOS &amp; Windows</p>
-  <p>v2.5.2 | Pure Rust Native Binary | MIT License | Antigravity 2.0+ | macOS (arm64/x64) &amp; Windows (x64)</p>
+  <p>v2.7.0 | Pure Rust Native Binary | MIT License | Antigravity 2.0+ | macOS (arm64/x64) &amp; Windows (x64)</p>
   <p><a href="README.md">简体中文</a> | <strong>English</strong></p>
   <p>
     <a href="#option-1-one-prompt-agent-auto-install-recommended">Agent Auto-Install</a> |
@@ -86,7 +86,7 @@ No client restart is needed. **Computer Use** appears immediately in the Antigra
 
 ## Built-in MCP Tools & Capabilities
 
-When enabled, the plugin exposes the `computer-use` skill and the Pure-Rust Stdio MCP server `computer-use` (**18 tools** + **Built-In Visual Control Panel**):
+When enabled, the plugin exposes the `computer-use` skill and the Pure-Rust Stdio MCP server `computer-use` (**20 tools** + **Built-In Visual Control Panel**):
 
 | Tool | Description |
 | :--- | :--- |
@@ -101,15 +101,20 @@ When enabled, the plugin exposes the `computer-use` skill and the Pure-Rust Stdi
 | `desktop_act` | **Stateful Semantic Actuation**: execute drift-guarded `click`, `double_click`, `set_value`, `focus`, `toggle`, or `select` via `element_token`/`snapshot_id`/`capture_id` with post-action readback verification |
 | `desktop_browser` | **Pure-Rust Loopback CDP Bridge**: zero-dependency local `127.0.0.1` Chrome/Edge/Brave/Electron DevTools bridge (`targets`, `inspect`, `navigate`, `click`, `set_value`, `eval`) with explicit profile consent & unique-or-refuse window binding |
 | `desktop_wait_text` | **Zero image tokens**: poll locally until target UI text appears |
-| `desktop_screenshot` | Capture desktop, region, or occluded app window (Windows auto-upgrades black DirectComposition `PrintWindow` frames to D3D11 WGC), returning `capture_id` with optional `annotate_som=true`, `annotate_grid=true`, & `skip_if_unchanged=true` |
-| `desktop_draw` | **Canvas & Whiteboard Drawing**: zero-bow multi-point strokes, Catmull-Rom smooth curves, lines/rects/rounded rects/circles/ellipses/arrows, and modifier-constrained `drag_box` (`Shift`/`Alt`/`Space`) |
-| `desktop_batch` | Execute a multi-step declarative JSON sequence of desktop, canvas drawing, & multi-app actions in one round-trip |
+| `desktop_screenshot` | Capture desktop, region, or occluded app window (zero-disk in-memory CoreGraphics on macOS; D3D11 WGC fallback on Windows), defaulting to fast JPEG (`quality=80`, `max_width=1280`, optional lossless PNG) with 256×160 Luma FrameGate (`changed_rect`), `capture_id`, `annotate_som=true`, `annotate_grid=true`, & `skip_if_unchanged=true` |
+| `desktop_annotate` | **Z-Ordered Guide Mode Annotations**: render non-intrusive highlights, circles, points, arrows, or cards directly above target windows (auto-follows window moves; single `Esc` clears) |
+| `desktop_routine` | **Coordinate-Free Semantic Routines**: save and replay parameterized `{{param}}` multi-step workflows locally with zero hardcoded coordinates |
+| `desktop_draw` | **Canvas & Whiteboard Drawing**: zero-bow multi-point strokes, Catmull-Rom smooth curves, lines/rects/rounded rects/circles/ellipses/arrows, and modifier-constrained `drag_box` (`Shift`/`Alt`/`Space`) with origin rollback on abort |
+| `desktop_batch` | **Adaptive Micro-Decision Batch Execution**: execute multi-step declarative JSON sequences with `if_text`/`unless_text` guards, `optional`/`on_error` resilience, reactive `wait_appear_ms`, `set_field`, and fused `ui_delta` snapshots in one round-trip |
 | `desktop_exec` | Run embedded **Rhai** scripts in a persistent `session_id` with `app()`, `click_text()`, `draw_path()`, `screenshot_grid()`, `log()`, `display()` — zero Python required |
 | `desktop_close_session` | Clear and close a persistent desktop session and its HUD overlays |
 | `desktop_dashboard` | **Built-in Visual Control Panel** (also accessible from Antigravity's left sidebar & right `+` menu): inspect version/permissions/HUD status and click **Check Updates / Upgrade Now** |
 | `desktop_update` | Query the latest GitHub Release (`action="check"`) or perform a zero-dependency in-place hot self-upgrade (`action="upgrade"`) |
 
 ### Key Highlights
+- **End-to-End Fast-Loop Execution & Custom-Canvas Primitives (`v2.7.0`)**: Auto-penetrates newly spawned same-PID macOS floating/modal child windows (`layer=3..23`) and surfaces **`ui_delta.active_modal`** (live `window_id`, `snapshot_id`, `el_X_Y` tokens, and `ocr_preview`); adds window-local **`crop` ROI screenshots (with offset-aware coordinate grid) + `include_ocr` / `ocr_region`** to eliminate screenshot-offload double round-trips; adds O(W×H) pixel-diff **`hover_click_emerging`** for hover-revealed buttons, closed-loop local **`scroll_until_text`**, adaptive **`wait_settled`**, a bundled **`desktop-operator`** fast-lane subagent, and an app playbook for Jianying Pro / CapCut.
+- **Ultra-Smooth Low-Latency Closed Loop Without External LLM APIs (`v2.6.0`)**: High-frequency mutating actions (`desktop_open_app`, `desktop_menu`, `desktop_click_text`, `desktop_act`, `desktop_batch`) automatically return a fused lightweight **`ui_delta`** snapshot, eliminating redundant `inspect_ui` round-trips; `desktop_batch` adds `if_text`/`unless_text` guards, `optional`/`on_error` resilience, and reactive `wait_appear_ms`; coordinate-free **`desktop_routine`** macros replay repeatable flows locally; zero-disk CoreGraphics capture, fast JPEG + 256×160 Luma FrameGate, adaptive settle polling, and Flash subagent fast-lane guidance in `SKILL.md` eliminate choppy per-step thinking pauses.
+- **Z-Ordered Guide Annotations & Hardened Local Safety Gate (`v2.6.0`)**: **`desktop_annotate`** overlays non-intrusive visual guidance that tracks window moves and clears on a single `Esc`; engine-level hard exclusion of macOS `AXSecureTextField` & Windows `UIA_IsPassword` subtrees, automatic credential redaction, obfuscated shell-command blocking, high-risk confirmation gates (`confirmation_required`), PID + process-start-time identity guards (`process_recycled`), dynamic international keyboard layout resolution (macOS Carbon TIS / Windows `VkKeyScanExW`), origin-rollback drag protection, and a global **double-`Esc` emergency stop**.
 - **Built-In Visual Dashboard & One-Click Hot Self-Upgrade**: Powered by Antigravity MCP Apps (`ui://computer-use/dashboard.html`), open the **Computer Use** panel directly from the sidebar, right `+` menu, or chat to view permissions/HUD status and click **Check Updates / Upgrade Now** for atomic download, verification, hot swap, and live MCP server reload (also available via `computer-use cli update`).
 - **100% Pure Rust, Zero Runtime Dependencies**: One native binary powers the MCP server, 60 FPS native HUD overlay daemon, and CLI — millisecond startup, minimal footprint, zero Python or `.venv` setup errors.
 - **Zero-Screenshot Semantic Grounding (5–15× Faster, 80%–95% Fewer Tokens)**: Native accessibility scanning with automatic macOS Electron/Chromium/CEF `AXManualAccessibility` enablement & background `AXWebArea` flush, native Windows COM `UI Automation (UIA)` batched scanning + D3D11 `Windows Graphics Capture (WGC)` fallback, zero-dependency OS offline Chinese/English OCR (Apple `Vision.framework` / Windows WinRT `OcrEngine`), pure-Rust ZNCC icon matching, and Set-of-Marks `[1][2]` overlays.
@@ -119,7 +124,7 @@ When enabled, the plugin exposes the `computer-use` skill and the Pure-Rust Stdi
 - **Zero Physical Mouse Hijack & Non-Intrusive Background Control**: By default, AI never moves your real physical cursor, never steals foreground focus (`open -g -a` / `start /min`), and never clobbers your clipboard — keep working in any foreground app while AI controls target apps in the background.
 - **Window-Scoped Simulated AI Cursor & True Z-Order Layering**: Each controlled app gets its own in-window 60 FPS simulated AI cursor (strictly clipped inside window bounds), glowing border, and top-left pill badge anchored directly above that specific window (`NSNormalWindowLevel` + `orderWindow:relativeTo:` on macOS; non-topmost `SetWindowPos` on Windows). Covered apps keep their HUD underneath foreground windows.
 - **Simultaneous Multi-App Collaboration & Capture Isolation**: Distinct color-coded collaborative badges (`● 协同控制 [1/2] · ...`), isolated occluded window capture, and OS screenshot exclusion (`NSWindowSharingNone` / `WDA_EXCLUDEFROMCAPTURE`).
-- **Physical Corner Fail-Safe**: Slamming your physical mouse to the top-left corner `(0, 0)` immediately aborts automation.
+- **Double-`Esc` & Physical Corner Fail-Safe**: Pressing `Esc` twice within 1 second (or slamming your physical mouse to `(0, 0)`) immediately aborts automation; a single `Esc` dismisses Guide Mode annotations.
 
 ---
 

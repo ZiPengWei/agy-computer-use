@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::hud_client::{hud_state_path, HudStateFile};
+use crate::hud_client::{hud_state_path, record_emergency_stop, HudAnnotationItem, HudStateFile};
 use crate::types::Bounds;
 use crate::windows::{
     ensure_dpi_aware, list_windows, resolve_app_window_from_list, GetWindowRect, IsIconic,
@@ -144,6 +144,70 @@ extern "system" {
     fn EndPaint(hwnd: HWND, lp_paint: *const PAINTSTRUCT) -> i32;
     fn FillRect(hdc: HDC, lprc: *const RECT, hbr: HGDIOBJ) -> i32;
     fn DrawTextW(hdc: HDC, lpch_text: *const u16, cch_text: i32, lprc: *mut RECT, format: u32) -> i32;
+    fn SetWindowsHookExW(
+        id_hook: i32,
+        lpfn: extern "system" fn(i32, WPARAM, LPARAM) -> isize,
+        hmod: isize,
+        dw_thread_id: u32,
+    ) -> isize;
+    fn UnhookWindowsHookEx(hhk: isize) -> i32;
+    fn CallNextHookEx(hhk: isize, n_code: i32, wparam: WPARAM, lparam: LPARAM) -> isize;
+}
+
+#[repr(C)]
+struct KBDLLHOOKSTRUCT {
+    vk_code: u32,
+    scan_code: u32,
+    flags: u32,
+    time: u32,
+    dw_extra_info: usize,
+}
+
+static WIN_LAST_ESC: Mutex<Option<Instant>> = Mutex::new(None);
+
+extern "system" fn win_ll_kbd_proc(n_code: i32, wparam: WPARAM, lparam: LPARAM) -> isize {
+    const WM_KEYDOWN: usize = 0x0100;
+    const WM_SYSKEYDOWN: usize = 0x0104;
+    const VK_ESCAPE: u32 = 0x1B;
+    if n_code >= 0 && (wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN) && lparam != 0 {
+        unsafe {
+            let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
+            if kb.dw_extra_info != crate::safety::CUA_EVENT_TAG as usize && kb.vk_code == VK_ESCAPE {
+                let now = Instant::now();
+                let mut is_double = false;
+                if let Ok(mut g) = WIN_LAST_ESC.lock() {
+                    if let Some(prev) = *g {
+                        if now.duration_since(prev).as_secs_f64() <= 1.0 {
+                            is_double = true;
+                            *g = None;
+                        } else {
+                            *g = Some(now);
+                        }
+                    } else {
+                        *g = Some(now);
+                    }
+                }
+                if is_double {
+                    record_emergency_stop("double_esc");
+                }
+                if let Ok(mut hg) = WIN_HUD_GLOBAL.lock() {
+                    if let Some(ref mut st) = *hg {
+                        for tr in st.tracks.values_mut() {
+                            tr.annotations.clear();
+                            if is_double {
+                                tr.action = "⏹ 已触发急停 (Esc×2)".to_string();
+                                tr.last_event = now;
+                            }
+                            if tr.visible && tr.overlay_hwnd != 0 {
+                                InvalidateRect(tr.overlay_hwnd, ptr::null(), 0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(0, n_code, wparam, lparam) }
 }
 
 #[link(name = "gdi32")]
@@ -190,6 +254,20 @@ struct WinRipple {
     delay_sec: f64,
 }
 
+struct WinAnnotation {
+    item: HudAnnotationItem,
+    created_at: Instant,
+}
+
+fn win_annotation_bgr(color: &str) -> u32 {
+    match color.trim().to_lowercase().as_str() {
+        "emerald" | "green" => 0x008F_CC33,
+        "sapphire" | "blue" => 0x00FA_944D,
+        "crimson" | "red" => 0x005C_57F2,
+        _ => 0x0038_B8FA, // Warm executive amber in BGR
+    }
+}
+
 struct WinAppTrack {
     #[allow(dead_code)]
     target_hwnd: HWND,
@@ -202,6 +280,7 @@ struct WinAppTrack {
     cy: Option<f64>,
     trail: VecDeque<(f64, f64, Instant)>,
     ripples: Vec<WinRipple>,
+    annotations: Vec<WinAnnotation>,
     overlay_hwnd: HWND,
     visible: bool,
 }
@@ -424,6 +503,87 @@ unsafe fn paint_overlay_hwnd(ov_hwnd: HWND, hdc: HDC, paint_rc: RECT) {
         SelectObject(hdc, oaf);
         DeleteObject(ai_font);
     }
+
+    // 6. Guide Mode visual teaching annotations (highlight / circle / point / arrow / card)
+    for ann in &tr.annotations {
+        let it = &ann.item;
+        let acol = win_annotation_bgr(&it.color);
+        let ax = (it.x.round() as i32) - ox;
+        let ay = (it.y.round() as i32) - oy;
+        let shape = it.shape.trim().to_lowercase();
+        let apen = CreatePen(PS_SOLID, 2, acol);
+        let prev_p = SelectObject(hdc, apen);
+        let prev_b = SelectObject(hdc, null_brush);
+        let mut lx = ax;
+        let mut ly = (ay - 22).max(2);
+
+        match shape.as_str() {
+            "highlight" | "box" | "rect" => {
+                let aw = it.width.max(20.0).round() as i32;
+                let ah = it.height.max(18.0).round() as i32;
+                RoundRect(hdc, ax, ay, ax + aw, ay + ah, 10, 10);
+            }
+            "circle" | "point" => {
+                let rad = it.radius.clamp(12.0, 120.0).round() as i32;
+                Ellipse(hdc, ax - rad, ay - rad, ax + rad, ay + rad);
+                lx = ax + rad + 6;
+                ly = (ay - 10).max(2);
+            }
+            "arrow" => {
+                let tx = (it.to_x.round() as i32) - ox;
+                let ty = (it.to_y.round() as i32) - oy;
+                MoveToEx(hdc, ax, ay, ptr::null_mut());
+                LineTo(hdc, tx, ty);
+                let dx = (tx - ax) as f64;
+                let dy = (ty - ay) as f64;
+                let len = (dx * dx + dy * dy).sqrt().max(1.0);
+                let ux = dx / len;
+                let uy = dy / len;
+                let bx = (tx as f64) - ux * 12.0;
+                let by = (ty as f64) - uy * 12.0;
+                let tri = [
+                    POINT { x: tx, y: ty },
+                    POINT { x: (bx - uy * 6.0).round() as i32, y: (by + ux * 6.0).round() as i32 },
+                    POINT { x: (bx + uy * 6.0).round() as i32, y: (by - ux * 6.0).round() as i32 },
+                ];
+                let tbrush = CreateSolidBrush(acol);
+                let ob_t = SelectObject(hdc, tbrush);
+                Polygon(hdc, tri.as_ptr(), 3);
+                SelectObject(hdc, ob_t);
+                DeleteObject(tbrush);
+            }
+            _ => {
+                lx = ax;
+                ly = ay.max(2);
+            }
+        }
+        SelectObject(hdc, prev_p);
+        SelectObject(hdc, prev_b);
+        DeleteObject(apen);
+
+        if !it.label.trim().is_empty() {
+            let txt = it.label.trim();
+            let pw = ((txt.chars().count() as i32) * 9 + 18).clamp(52, 320);
+            let ph = 22;
+            let pbg = CreateSolidBrush(0x0021_1712);
+            let pbd = CreatePen(PS_SOLID, 1, acol);
+            let op_l = SelectObject(hdc, pbd);
+            let ob_l = SelectObject(hdc, pbg);
+            RoundRect(hdc, lx, ly, lx + pw, ly + ph, 8, 8);
+            SelectObject(hdc, op_l);
+            SelectObject(hdc, ob_l);
+            DeleteObject(pbd);
+            DeleteObject(pbg);
+
+            let lfont = CreateFontW(13, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 0, 0, font_face.as_ptr());
+            let olf = SelectObject(hdc, lfont);
+            let wlbl = to_wide(txt);
+            let mut lrc = RECT { left: lx + 8, top: ly, right: lx + pw - 6, bottom: ly + ph };
+            DrawTextW(hdc, wlbl.as_ptr(), (wlbl.len() - 1) as i32, &mut lrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(hdc, olf);
+            DeleteObject(lfont);
+        }
+    }
 }
 
 pub fn run_hud_daemon(host: &str, port: u16) -> Result<(), String> {
@@ -477,6 +637,7 @@ pub fn run_hud_daemon(host: &str, port: u16) -> Result<(), String> {
     let _ = fs::write(&state_path, serde_json::to_string_pretty(&st_file).unwrap_or_default());
 
     let own_pid = std::process::id();
+    let kbd_hook = unsafe { SetWindowsHookExW(13 /* WH_KEYBOARD_LL */, win_ll_kbd_proc, 0, 0) };
     let mut next_palette = 0usize;
     let mut last_poll = Instant::now();
     let mut buf = [0u8; 8192];
@@ -531,6 +692,9 @@ pub fn run_hud_daemon(host: &str, port: u16) -> Result<(), String> {
                     tr.ripples.retain(|r| {
                         now.duration_since(r.started_at).as_secs_f64() <= (RIPPLE_DURATION_SEC + r.delay_sec)
                     });
+                    tr.annotations.retain(|a| {
+                        now.duration_since(a.created_at).as_secs_f64() <= a.item.ttl_sec
+                    });
                     if tr.visible && tr.overlay_hwnd != 0 {
                         unsafe {
                             InvalidateRect(tr.overlay_hwnd, ptr::null(), 0);
@@ -549,6 +713,12 @@ pub fn run_hud_daemon(host: &str, port: u16) -> Result<(), String> {
             }
         }
         std::thread::sleep(Duration::from_millis(16));
+    }
+
+    if kbd_hook != 0 {
+        unsafe {
+            UnhookWindowsHookEx(kbd_hook);
+        }
     }
 
     // Cleanup all overlay windows
@@ -588,6 +758,24 @@ fn handle_win_hud_msg(
     let Some(ref mut st) = *g else {
         return;
     };
+
+    if mtype == "clear_annotations" {
+        let twid = msg.get("window_id").and_then(Value::as_u64).unwrap_or(0) as HWND;
+        let tapp = msg.get("app").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+        for (&h, tr) in st.tracks.iter_mut() {
+            let matched = if twid != 0 {
+                h == twid
+            } else if !tapp.is_empty() {
+                tr.app_name.to_lowercase().contains(&tapp)
+            } else {
+                true
+            };
+            if matched {
+                tr.annotations.clear();
+            }
+        }
+        return;
+    }
 
     if mtype == "clear" {
         let twid = msg.get("window_id").and_then(Value::as_u64).unwrap_or(0) as HWND;
@@ -657,6 +845,7 @@ fn handle_win_hud_msg(
             cy: None,
             trail: VecDeque::with_capacity(14),
             ripples: Vec::new(),
+            annotations: Vec::new(),
             overlay_hwnd: 0,
             visible: false,
         }
@@ -707,6 +896,25 @@ fn handle_win_hud_msg(
                 delay_sec: (i as f64) * 0.11,
             });
         }
+    } else if mtype == "annotate" {
+        let replace = msg.get("replace").and_then(Value::as_bool).unwrap_or(false);
+        if replace {
+            tr.annotations.clear();
+        }
+        if let Some(arr) = msg.get("items").and_then(Value::as_array) {
+            for raw_item in arr.iter().take(24) {
+                if let Ok(mut item) = serde_json::from_value::<HudAnnotationItem>(raw_item.clone()) {
+                    if item.ttl_sec <= 0.0 {
+                        item.ttl_sec = 18.0;
+                    }
+                    item.ttl_sec = item.ttl_sec.clamp(1.0, 120.0);
+                    tr.annotations.push(WinAnnotation {
+                        item,
+                        created_at: now,
+                    });
+                }
+            }
+        }
     }
 
     if tr.overlay_hwnd == 0 {
@@ -752,7 +960,9 @@ fn sync_win_tracks(now: Instant) {
     };
     let mut expired = Vec::new();
     for (&hwnd, tr) in st.tracks.iter_mut() {
-        if now.duration_since(tr.last_event).as_secs_f64() > IDLE_TIMEOUT_SEC {
+        if now.duration_since(tr.last_event).as_secs_f64() > IDLE_TIMEOUT_SEC
+            && tr.annotations.is_empty()
+        {
             expired.push(hwnd);
             continue;
         }
@@ -770,6 +980,18 @@ fn sync_win_tracks(now: Instant) {
             let bh = r.bottom - r.top;
             if bw < 60 || bh < 40 {
                 continue;
+            }
+            if let Some(old_b) = tr.bounds {
+                let dx = (r.left - old_b.x) as f64;
+                let dy = (r.top - old_b.y) as f64;
+                if dx.abs() > 0.5 || dy.abs() > 0.5 {
+                    for ann in tr.annotations.iter_mut() {
+                        ann.item.x += dx;
+                        ann.item.y += dy;
+                        ann.item.to_x += dx;
+                        ann.item.to_y += dy;
+                    }
+                }
             }
             tr.bounds = Some(Bounds { x: r.left, y: r.top, width: bw, height: bh });
             if tr.overlay_hwnd == 0 {

@@ -617,7 +617,7 @@ fn sync_bundle_files(extracted_root: &Path, install_dir: &Path) -> Result<(), St
             })?;
         }
     }
-    for subdir in ["assets", "docs", "scripts", "skills"] {
+    for subdir in ["agents", "assets", "docs", "scripts", "skills"] {
         let src = extracted_root.join(subdir);
         if src.is_dir() {
             let dst = install_dir.join(subdir);

@@ -10,12 +10,39 @@ use objc::runtime::{Class, Object, Sel, BOOL, NO, YES};
 use objc::{class, msg_send, sel, sel_impl};
 use serde_json::Value;
 
-use crate::hud_client::{hud_state_path, HudStateFile};
+use crate::hud_client::{hud_state_path, record_emergency_stop, HudAnnotationItem, HudStateFile};
 use crate::macos::ax::{
     list_windows, nsstring_from_str, resolve_app_window_from_list, AutoReleasePool, CGPoint,
-    CGRect, CGSize,
+    CGRect, CGSize, K_CG_EVENT_SOURCE_USER_DATA,
 };
 use crate::types::Bounds;
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGEventTapCreate(
+        tap: u32,
+        place: u32,
+        options: u32,
+        events_of_interest: u64,
+        callback: extern "C" fn(*mut c_void, u32, *mut c_void, *mut c_void) -> *mut c_void,
+        user_info: *mut c_void,
+    ) -> *mut c_void;
+    fn CGEventTapEnable(tap: *mut c_void, enable: bool);
+    fn CGEventGetIntegerValueField(event: *mut c_void, field: u32) -> i64;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    static kCFRunLoopCommonModes: *const c_void;
+    fn CFMachPortCreateRunLoopSource(
+        allocator: *const c_void,
+        port: *mut c_void,
+        order: isize,
+    ) -> *mut c_void;
+    fn CFRunLoopGetMain() -> *mut c_void;
+    fn CFRunLoopAddSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+    fn CFRunLoopRemoveSource(rl: *mut c_void, source: *mut c_void, mode: *const c_void);
+}
 
 const IDLE_TIMEOUT_SEC: f64 = 12.0;
 const FADE_DURATION_SEC: f64 = 1.0;
@@ -57,6 +84,21 @@ struct ClickRipple {
     delay_sec: f64,
 }
 
+#[derive(Clone)]
+struct ActiveAnnotation {
+    item: HudAnnotationItem,
+    created_at: Instant,
+}
+
+fn annotation_rgb(color: &str) -> (f64, f64, f64) {
+    match color.trim().to_lowercase().as_str() {
+        "emerald" | "green" => (0.20, 0.80, 0.56),
+        "sapphire" | "blue" => (0.30, 0.58, 0.98),
+        "crimson" | "red" => (0.95, 0.34, 0.36),
+        _ => (0.98, 0.72, 0.22), // Warm executive amber default
+    }
+}
+
 struct AppOverlayTrack {
     window_id: u64,
     target_app: String,
@@ -73,6 +115,7 @@ struct AppOverlayTrack {
     last_click_press_at: Option<Instant>,
     trail: VecDeque<(f64, f64, Instant)>,
     ripples: Vec<ClickRipple>,
+    annotations: Vec<ActiveAnnotation>,
     ns_window: *mut Object,
     ns_view: *mut Object,
     overlay_wid: u64,
@@ -92,6 +135,9 @@ struct HudController {
     should_quit: bool,
     view_class: *const Class,
     window_class: *const Class,
+    last_esc_at: Option<Instant>,
+    esc_tap: *mut c_void,
+    esc_source: *mut c_void,
 }
 
 #[link(name = "AppKit", kind = "framework")]
@@ -277,6 +323,26 @@ impl HudController {
             self.should_quit = true;
             return;
         }
+        if mtype == "clear_annotations" {
+            let twid = msg.get("window_id").and_then(Value::as_u64).unwrap_or(0);
+            let tapp = msg.get("app").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+            for (&w, tr) in self.tracks.iter_mut() {
+                let matched = if twid > 0 {
+                    w == twid
+                } else if !tapp.is_empty() {
+                    tr.target_app.to_lowercase().contains(&tapp)
+                        || tr.display_app_name.to_lowercase().contains(&tapp)
+                } else {
+                    true
+                };
+                if matched && !tr.annotations.is_empty() {
+                    tr.annotations.clear();
+                    tr.needs_redraw = true;
+                }
+            }
+            return;
+        }
+
         if mtype == "clear" {
             let twid = msg.get("window_id").and_then(Value::as_u64).unwrap_or(0);
             let tapp = msg.get("app").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
@@ -362,6 +428,7 @@ impl HudController {
                 last_click_press_at: None,
                 trail: VecDeque::with_capacity(16),
                 ripples: Vec::new(),
+                annotations: Vec::new(),
                 ns_window: std::ptr::null_mut(),
                 ns_view: std::ptr::null_mut(),
                 overlay_wid: 0,
@@ -430,6 +497,25 @@ impl HudController {
                     delay_sec: (i as f64) * 0.11,
                 });
             }
+        } else if mtype == "annotate" {
+            let replace = msg.get("replace").and_then(Value::as_bool).unwrap_or(false);
+            if replace {
+                track.annotations.clear();
+            }
+            if let Some(arr) = msg.get("items").and_then(Value::as_array) {
+                for raw_item in arr.iter().take(24) {
+                    if let Ok(mut item) = serde_json::from_value::<HudAnnotationItem>(raw_item.clone()) {
+                        if item.ttl_sec <= 0.0 {
+                            item.ttl_sec = 18.0;
+                        }
+                        item.ttl_sec = item.ttl_sec.clamp(1.0, 120.0);
+                        track.annotations.push(ActiveAnnotation {
+                            item,
+                            created_at: now,
+                        });
+                    }
+                }
+            }
         }
 
         if track.bounds.is_some() && track.ns_window.is_null() {
@@ -475,14 +561,23 @@ impl HudController {
                 track.pid = *pid;
             }
 
-            if let (Some(old_b), Some(cx), Some(cy)) = (track.bounds, track.cursor_x, track.cursor_y) {
+            if let Some(old_b) = track.bounds {
                 let dx = (live_bounds.x - old_b.x) as f64;
                 let dy = (live_bounds.y - old_b.y) as f64;
                 if dx.abs() > 0.5 || dy.abs() > 0.5 {
-                    let (nx, ny) = live_bounds.clamp_point(cx + dx, cy + dy);
-                    track.cursor_x = Some(nx);
-                    track.cursor_y = Some(ny);
-                    track.trail.clear();
+                    if let (Some(cx), Some(cy)) = (track.cursor_x, track.cursor_y) {
+                        let (nx, ny) = live_bounds.clamp_point(cx + dx, cy + dy);
+                        track.cursor_x = Some(nx);
+                        track.cursor_y = Some(ny);
+                        track.trail.clear();
+                    }
+                    for ann in track.annotations.iter_mut() {
+                        ann.item.x += dx;
+                        ann.item.y += dy;
+                        ann.item.to_x += dx;
+                        ann.item.to_y += dy;
+                    }
+                    track.needs_redraw = true;
                 }
             }
             track.bounds = Some(*live_bounds);
@@ -574,8 +669,16 @@ impl HudController {
                 track.needs_redraw = true;
             }
 
+            let before_ann = track.annotations.len();
+            track.annotations.retain(|a| {
+                now.duration_since(a.created_at).as_secs_f64() <= a.item.ttl_sec
+            });
+            if track.annotations.len() != before_ann || !track.annotations.is_empty() {
+                track.needs_redraw = true;
+            }
+
             let idle = now.duration_since(track.last_event_at).as_secs_f64();
-            if idle > IDLE_TIMEOUT_SEC {
+            if idle > IDLE_TIMEOUT_SEC && track.annotations.is_empty() {
                 let fade = idle - IDLE_TIMEOUT_SEC;
                 if fade >= FADE_DURATION_SEC {
                     expired.push(wid);
@@ -753,6 +856,158 @@ impl HudController {
         }
 
         let _: () = msg_send![class!(NSGraphicsContext), restoreGraphicsState];
+
+        // 4. Guide Mode visual teaching annotations (highlight / circle / point / arrow / card)
+        for ann in &track.annotations {
+            Self::draw_annotation(&ann.item, origin_x, origin_y, alpha, t_sec);
+        }
+    }
+
+    unsafe fn draw_annotation(
+        item: &HudAnnotationItem,
+        origin_x: f64,
+        origin_y: f64,
+        alpha: f64,
+        t_sec: f64,
+    ) {
+        let (cr, cg, cb) = annotation_rgb(&item.color);
+        let pulse = 0.5 + 0.5 * (t_sec * 3.4).sin();
+        let x = item.x - origin_x;
+        let y = item.y - origin_y;
+        let shape = item.shape.trim().to_lowercase();
+        let label_anchor = match shape.as_str() {
+            "highlight" | "box" | "rect" => {
+                let w = item.width.max(20.0);
+                let h = item.height.max(18.0);
+                let r = CGRect {
+                    origin: CGPoint { x, y },
+                    size: CGSize { width: w, height: h },
+                };
+                let p: *mut Object = msg_send![
+                    class!(NSBezierPath),
+                    bezierPathWithRoundedRect: r
+                    xRadius: 8.0f64
+                    yRadius: 8.0f64
+                ];
+                let fill = rgba(cr, cg, cb, alpha * (0.12 + 0.05 * pulse));
+                let _: () = msg_send![fill, setFill];
+                let _: () = msg_send![p, fill];
+                let _: () = msg_send![p, setLineWidth: 2.2f64];
+                let stroke = rgba(cr, cg, cb, alpha * (0.85 + 0.12 * pulse));
+                let _: () = msg_send![stroke, setStroke];
+                let _: () = msg_send![p, stroke];
+                (x, y - 24.0)
+            }
+            "circle" | "point" => {
+                let rad = item.radius.clamp(12.0, 120.0);
+                let outer_r = rad + pulse * 4.5;
+                let or = CGRect {
+                    origin: CGPoint { x: x - outer_r, y: y - outer_r },
+                    size: CGSize { width: outer_r * 2.0, height: outer_r * 2.0 },
+                };
+                let op: *mut Object = msg_send![class!(NSBezierPath), bezierPathWithOvalInRect: or];
+                let of = rgba(cr, cg, cb, alpha * 0.10);
+                let _: () = msg_send![of, setFill];
+                let _: () = msg_send![op, fill];
+                let _: () = msg_send![op, setLineWidth: 2.2f64];
+                let os = rgba(cr, cg, cb, alpha * 0.92);
+                let _: () = msg_send![os, setStroke];
+                let _: () = msg_send![op, stroke];
+
+                let dot_r = CGRect {
+                    origin: CGPoint { x: x - 4.0, y: y - 4.0 },
+                    size: CGSize { width: 8.0, height: 8.0 },
+                };
+                let dp: *mut Object = msg_send![class!(NSBezierPath), bezierPathWithOvalInRect: dot_r];
+                let df = rgba(cr, cg, cb, alpha);
+                let _: () = msg_send![df, setFill];
+                let _: () = msg_send![dp, fill];
+                (x + rad * 0.7 + 6.0, y - 12.0)
+            }
+            "arrow" => {
+                let tx = item.to_x - origin_x;
+                let ty = item.to_y - origin_y;
+                let line: *mut Object = msg_send![class!(NSBezierPath), bezierPath];
+                let _: () = msg_send![line, moveToPoint: CGPoint { x, y }];
+                let _: () = msg_send![line, lineToPoint: CGPoint { x: tx, y: ty }];
+                let _: () = msg_send![line, setLineCapStyle: 1usize];
+                let _: () = msg_send![line, setLineWidth: 2.6f64];
+                let st = rgba(cr, cg, cb, alpha * 0.95);
+                let _: () = msg_send![st, setStroke];
+                let _: () = msg_send![line, stroke];
+
+                let dx = tx - x;
+                let dy = ty - y;
+                let len = (dx * dx + dy * dy).sqrt().max(1.0);
+                let ux = dx / len;
+                let uy = dy / len;
+                let head_len = 13.0;
+                let head_w = 6.5;
+                let bx = tx - ux * head_len;
+                let by = ty - uy * head_len;
+                let p1 = CGPoint { x: tx, y: ty };
+                let p2 = CGPoint { x: bx - uy * head_w, y: by + ux * head_w };
+                let p3 = CGPoint { x: bx + uy * head_w, y: by - ux * head_w };
+                let tri: *mut Object = msg_send![class!(NSBezierPath), bezierPath];
+                let _: () = msg_send![tri, moveToPoint: p1];
+                let _: () = msg_send![tri, lineToPoint: p2];
+                let _: () = msg_send![tri, lineToPoint: p3];
+                let _: () = msg_send![tri, closePath];
+                let tf = rgba(cr, cg, cb, alpha * 0.98);
+                let _: () = msg_send![tf, setFill];
+                let _: () = msg_send![tri, fill];
+                (x, y - 24.0)
+            }
+            _ => {
+                // "card"
+                (x, y)
+            }
+        };
+
+        if !item.label.trim().is_empty() {
+            let font: *mut Object = msg_send![class!(NSFont), boldSystemFontOfSize: 11.5f64];
+            let txt_col = rgba(0.98, 0.99, 1.0, alpha);
+            let keys: [*mut Object; 2] = [NSFontAttributeName, NSForegroundColorAttributeName];
+            let vals: [*mut Object; 2] = [font, txt_col];
+            let attrs: *mut Object = msg_send![
+                class!(NSDictionary),
+                dictionaryWithObjects: vals.as_ptr()
+                forKeys: keys.as_ptr()
+                count: 2usize
+            ];
+            let alloc_s: *mut Object = msg_send![class!(NSAttributedString), alloc];
+            let attr_s: *mut Object = msg_send![alloc_s, initWithString: nsstring_from_str(item.label.trim()) attributes: attrs];
+            let _: *mut Object = msg_send![attr_s, autorelease];
+            let sz: CGSize = msg_send![attr_s, size];
+            let pw = sz.width + 16.0;
+            let ph = (sz.height + 8.0).max(22.0);
+            let lx = label_anchor.0.max(4.0);
+            let ly = label_anchor.1.max(4.0);
+            let pill_r = CGRect {
+                origin: CGPoint { x: lx, y: ly },
+                size: CGSize { width: pw, height: ph },
+            };
+            let pill: *mut Object = msg_send![
+                class!(NSBezierPath),
+                bezierPathWithRoundedRect: pill_r
+                xRadius: 6.5f64
+                yRadius: 6.5f64
+            ];
+            let bg = rgba(0.08, 0.10, 0.14, alpha * 0.94);
+            let _: () = msg_send![bg, setFill];
+            let _: () = msg_send![pill, fill];
+            let _: () = msg_send![pill, setLineWidth: 1.2f64];
+            let bd = rgba(cr, cg, cb, alpha * 0.90);
+            let _: () = msg_send![bd, setStroke];
+            let _: () = msg_send![pill, stroke];
+            let _: () = msg_send![
+                attr_s,
+                drawAtPoint: CGPoint {
+                    x: lx + 8.0,
+                    y: ly + (ph - sz.height) / 2.0,
+                }
+            ];
+        }
     }
 
     unsafe fn draw_badge_pill(
@@ -1065,6 +1320,69 @@ extern "C" fn view_draw_rect(this: &Object, _cmd: Sel, _rect: CGRect) {
     }
 }
 
+extern "C" fn esc_tap_callback(
+    _proxy: *mut c_void,
+    event_type: u32,
+    event: *mut c_void,
+    user_info: *mut c_void,
+) -> *mut c_void {
+    if user_info.is_null() {
+        return event;
+    }
+    unsafe {
+        let ctrl = &mut *(user_info as *mut HudController);
+        // kCGEventTapDisabledByTimeout (0xFFFFFFFE) / kCGEventTapDisabledByUserInput (0xFFFFFFFF)
+        if event_type == 0xFFFF_FFFE || event_type == 0xFFFF_FFFF {
+            if !ctrl.esc_tap.is_null() {
+                CGEventTapEnable(ctrl.esc_tap, true);
+            }
+            return event;
+        }
+        // kCGEventKeyDown == 10
+        if event_type == 10 && !event.is_null() {
+            let tag = CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA);
+            if tag == crate::safety::CUA_EVENT_TAG {
+                return event;
+            }
+            // kCGKeyboardEventKeycode == 9; macOS Escape keycode == 53
+            let keycode = CGEventGetIntegerValueField(event, 9);
+            if keycode == 53 {
+                let now = Instant::now();
+                let mut cleared_any = false;
+                for tr in ctrl.tracks.values_mut() {
+                    if !tr.annotations.is_empty() {
+                        tr.annotations.clear();
+                        tr.needs_redraw = true;
+                        cleared_any = true;
+                    }
+                }
+                let is_double = ctrl
+                    .last_esc_at
+                    .map(|prev| now.duration_since(prev).as_secs_f64() <= 1.0)
+                    .unwrap_or(false);
+                if is_double {
+                    ctrl.last_esc_at = None;
+                    record_emergency_stop("double_esc");
+                    for tr in ctrl.tracks.values_mut() {
+                        tr.action_label = "⏹ 已触发急停 (Esc×2)".to_string();
+                        tr.last_event_at = now;
+                        tr.needs_redraw = true;
+                    }
+                } else {
+                    ctrl.last_esc_at = Some(now);
+                    if cleared_any {
+                        for tr in ctrl.tracks.values_mut() {
+                            tr.action_label = "已清除屏幕标注".to_string();
+                            tr.needs_redraw = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    event
+}
+
 extern "C" fn timer_tick(this: &Object, _cmd: Sel, _timer: *mut Object) {
     unsafe {
         let ctrl_ptr: *mut c_void = *this.get_ivar("_ctrl_ptr");
@@ -1144,8 +1462,27 @@ pub fn run_hud_daemon(host: &str, port: u16) -> Result<(), String> {
         should_quit: false,
         view_class: view_cls,
         window_class: window_cls,
+        last_esc_at: None,
+        esc_tap: std::ptr::null_mut(),
+        esc_source: std::ptr::null_mut(),
     });
     let ctrl_ptr = Box::into_raw(ctrl_box) as *mut c_void;
+
+    // Install listen-only CGEventTap for single-Esc (clear Guide ink) and double-Esc (global emergency stop).
+    unsafe {
+        // kCGSessionEventTap = 1, kCGHeadInsertEventTap = 0, kCGEventTapOptionListenOnly = 1, mask = (1 << kCGEventKeyDown(10))
+        let tap = CGEventTapCreate(1, 0, 1, 1u64 << 10, esc_tap_callback, ctrl_ptr);
+        if !tap.is_null() {
+            let src = CFMachPortCreateRunLoopSource(std::ptr::null(), tap, 0);
+            if !src.is_null() {
+                CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
+                CGEventTapEnable(tap, true);
+                let ctrl_mut = &mut *(ctrl_ptr as *mut HudController);
+                ctrl_mut.esc_tap = tap;
+                ctrl_mut.esc_source = src;
+            }
+        }
+    }
 
     let state_path = hud_state_path();
     if let Some(parent) = state_path.parent() {
@@ -1179,6 +1516,13 @@ pub fn run_hud_daemon(host: &str, port: u16) -> Result<(), String> {
     }
 
     unsafe {
+        let ctrl_mut = &mut *(ctrl_ptr as *mut HudController);
+        if !ctrl_mut.esc_tap.is_null() {
+            CGEventTapEnable(ctrl_mut.esc_tap, false);
+        }
+        if !ctrl_mut.esc_source.is_null() {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), ctrl_mut.esc_source, kCFRunLoopCommonModes);
+        }
         drop(Box::from_raw(ctrl_ptr as *mut HudController));
     }
 

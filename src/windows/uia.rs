@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::core::BSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT, RPC_E_CHANGED_MODE};
@@ -32,7 +32,8 @@ use windows::Win32::UI::Accessibility::{
     UIA_CustomControlTypeId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
     UIA_EditControlTypeId, UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId,
     UIA_HyperlinkControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
-    UIA_IsOffscreenPropertyId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
+    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_ListControlTypeId,
+    UIA_ListItemControlTypeId,
     UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
     UIA_NamePropertyId, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
     UIA_ScrollBarControlTypeId, UIA_SelectionItemIsSelectedPropertyId,
@@ -228,7 +229,7 @@ fn build_scan_cache_request(uia: &IUIAutomation) -> Result<IUIAutomationCacheReq
         for prop in [
             UIA_ControlTypePropertyId,
             UIA_NamePropertyId,
-            UIA_ValueValuePropertyId,
+            UIA_IsPasswordPropertyId,
             UIA_AutomationIdPropertyId,
             UIA_BoundingRectanglePropertyId,
             UIA_IsEnabledPropertyId,
@@ -294,6 +295,14 @@ pub fn scan_uia_elements(
         if ct == UIA_ScrollBarControlTypeId {
             return;
         }
+        // Hard privacy fence: password fields and their entire subtrees are never read or listed.
+        let is_pwd = elem
+            .CachedIsPassword()
+            .map(|b| b.as_bool())
+            .unwrap_or(false);
+        if is_pwd {
+            return;
+        }
         let (role, is_inter) = map_uia_control_type(ct);
 
         let offscreen = elem
@@ -313,11 +322,18 @@ pub fn scan_uia_elements(
             .ok()
             .map(|b| b.to_string().trim().to_string())
             .unwrap_or_default();
-        let val = elem
-            .GetCachedPropertyValue(UIA_ValueValuePropertyId)
-            .ok()
-            .and_then(|v| variant_to_opt_string(&v))
-            .unwrap_or_default();
+        let should_read_val = matches!(
+            role,
+            "TextField" | "ComboBox" | "Slider" | "Document" | "ProgressBar" | "Spinner"
+        ) || (ctx.include_static_text && role == "Text" && name.is_empty());
+        let val = if should_read_val {
+            elem.GetCurrentPropertyValue(UIA_ValueValuePropertyId)
+                .ok()
+                .and_then(|v| variant_to_opt_string(&v))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let auto_id = elem
             .CachedAutomationId()
             .ok()
@@ -600,18 +616,31 @@ pub fn uia_set_value_in_window(
             focused
         };
 
+        if el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) {
+            return None;
+        }
         let vp = el
             .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
             .ok()?;
         let bstr = BSTR::from(text);
         vp.SetValue(&bstr).ok()?;
-        thread::sleep(Duration::from_millis(15));
-        let after = vp
+        // Adaptive settle polling: exits immediately on Win32/UWP controls, waits up to 120ms for async Electron/WebView2.
+        let deadline = Instant::now() + Duration::from_millis(120);
+        let mut after = vp
             .CurrentValue()
             .ok()
             .map(|b| b.to_string())
             .unwrap_or_default();
-        let verified = after == text || after.contains(text);
+        let mut verified = after == text || after.contains(text);
+        while !verified && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(8));
+            after = vp
+                .CurrentValue()
+                .ok()
+                .map(|b| b.to_string())
+                .unwrap_or_default();
+            verified = after == text || after.contains(text);
+        }
         Some(UiaActOutcome {
             delivered_via: "uia_value_pattern".into(),
             readback_value: Some(after),
@@ -634,6 +663,15 @@ pub fn uia_act_in_window(
     let hwnd = HWND(window_id as usize as *mut c_void);
     unsafe {
         let el = find_uia_element_at_point(&uia, hwnd, gx.round() as i32, gy.round() as i32);
+        if let Some(ref e) = el {
+            if e.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) {
+                return Err(refusal_err(
+                    RefusalCode::PolicyDenied,
+                    "Target is a protected password field; reading or modifying it via semantic UIA is blocked",
+                    "Ask the user to enter credentials manually (or use desktop_annotate to guide them)",
+                ));
+            }
+        }
         match act.as_str() {
             "set_value" => {
                 let txt = value.unwrap_or("");

@@ -8,6 +8,8 @@ mod hud_client;
 mod mcp;
 mod policy;
 mod refusal;
+mod routine;
+mod safety;
 mod script_engine;
 mod snapshot;
 mod types;
@@ -23,6 +25,9 @@ mod windows;
 use hud_client::{DEFAULT_HUD_HOST, DEFAULT_HUD_PORT};
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    macos::ax::warm_keyboard_layout_on_main();
+
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(String::as_str).unwrap_or("mcp");
 

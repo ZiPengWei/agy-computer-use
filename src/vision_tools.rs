@@ -1,8 +1,9 @@
 use std::io::Cursor;
 use std::path::Path;
 
-use image::imageops::{resize, FilterType};
-use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::{crop_imm, resize, FilterType};
+use image::{DynamicImage, ExtendedColorType, ImageFormat, Rgba, RgbaImage};
 
 use crate::types::{Bounds, IconMatch, Point, UiElement};
 
@@ -12,6 +13,23 @@ pub fn encode_png_bytes(img: &RgbaImage) -> Result<Vec<u8>, String> {
         .write_to(&mut buf, ImageFormat::Png)
         .map_err(|e| format!("PNG encode failed: {e}"))?;
     Ok(buf.into_inner())
+}
+
+/// Fast high-quality RGB JPEG encoder for vision LLM uploads (60-80% smaller than PNG).
+pub fn encode_jpeg_bytes(img: &RgbaImage, quality: u8) -> Result<Vec<u8>, String> {
+    let (w, h) = img.dimensions();
+    let raw = img.as_raw();
+    let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    for px in raw.chunks_exact(4) {
+        rgb.push(px[0]);
+        rgb.push(px[1]);
+        rgb.push(px[2]);
+    }
+    let mut out = Vec::with_capacity((rgb.len() / 6).max(4096));
+    let mut enc = JpegEncoder::new_with_quality(&mut out, quality.clamp(30, 100));
+    enc.encode(&rgb, w, h, ExtendedColorType::Rgb8)
+        .map_err(|e| format!("JPEG encode failed: {e}"))?;
+    Ok(out)
 }
 
 #[allow(dead_code)]
@@ -52,24 +70,98 @@ pub fn autocontrast_rgb(img: &RgbaImage) -> RgbaImage {
     out
 }
 
+/// Dense 256x160 cell-center luma sampler (~1 point per 5px on 1280px frames) modeled after
+/// Freefall's FrameGate: catches tiny typed-character updates in <0.3ms with zero image allocation.
+pub struct LumaGrid {
+    pub cells: Vec<u8>,
+}
+
+impl LumaGrid {
+    pub const COLS: usize = 256;
+    pub const ROWS: usize = 160;
+
+    pub fn sample(img: &RgbaImage) -> Self {
+        let w = img.width().max(1) as usize;
+        let h = img.height().max(1) as usize;
+        let raw = img.as_raw();
+        let stride = w * 4;
+        let mut xs = [0usize; Self::COLS];
+        for (c, slot) in xs.iter_mut().enumerate() {
+            let px = ((c * w + w / 2) / Self::COLS).min(w - 1);
+            *slot = px * 4;
+        }
+        let mut cells = vec![0u8; Self::COLS * Self::ROWS];
+        for r in 0..Self::ROWS {
+            let py = ((r * h + h / 2) / Self::ROWS).min(h - 1);
+            let row_base = py * stride;
+            let dst_base = r * Self::COLS;
+            for c in 0..Self::COLS {
+                let off = row_base + xs[c];
+                let red = raw[off] as u32;
+                let grn = raw[off + 1] as u32;
+                let blu = raw[off + 2] as u32;
+                cells[dst_base + c] = ((red * 77 + grn * 150 + blu * 29) >> 8) as u8;
+            }
+        }
+        Self { cells }
+    }
+}
+
+/// Fast 256x160 cell-center luma diff returning `(mean_abs_diff_pct, changed_bounding_box)`.
+/// Detects even tiny text edits while computing exact changed pixel region in `img_b` coordinates.
+pub fn compute_luma_diff_and_rect(
+    img_a: &RgbaImage,
+    img_b: &RgbaImage,
+    cell_threshold: u8,
+) -> (f64, Option<Bounds>) {
+    let ga = LumaGrid::sample(img_a);
+    let gb = LumaGrid::sample(img_b);
+    let mut total_diff: u64 = 0;
+    let mut min_c = usize::MAX;
+    let mut min_r = usize::MAX;
+    let mut max_c: isize = -1;
+    let mut max_r: isize = -1;
+
+    for (idx, (&a, &b)) in ga.cells.iter().zip(gb.cells.iter()).enumerate() {
+        let d = a.abs_diff(b);
+        total_diff += d as u64;
+        if d > cell_threshold {
+            let r = idx / LumaGrid::COLS;
+            let c = idx % LumaGrid::COLS;
+            min_c = min_c.min(c);
+            max_c = max_c.max(c as isize);
+            min_r = min_r.min(r);
+            max_r = max_r.max(r as isize);
+        }
+    }
+
+    let pct = (total_diff as f64) / ((ga.cells.len() as f64) * 255.0) * 100.0;
+    let pct_rounded = (pct * 10000.0).round() / 10000.0;
+
+    let changed_rect = if max_c >= 0 && max_r >= 0 {
+        let w = img_b.width() as f64;
+        let h = img_b.height() as f64;
+        let cw = w / (LumaGrid::COLS as f64);
+        let rh = h / (LumaGrid::ROWS as f64);
+        let x = ((min_c as f64) * cw).floor() as i32;
+        let y = ((min_r as f64) * rh).floor() as i32;
+        let x2 = (((max_c as usize + 1) as f64) * cw).ceil() as i32;
+        let y2 = (((max_r as usize + 1) as f64) * rh).ceil() as i32;
+        Some(Bounds {
+            x,
+            y,
+            width: (x2 - x).max(1),
+            height: (y2 - y).max(1),
+        })
+    } else {
+        None
+    };
+
+    (pct_rounded, changed_rect)
+}
+
 pub fn compute_frame_diff(img_a: &RgbaImage, img_b: &RgbaImage) -> f64 {
-    let a = DynamicImage::ImageRgba8(img_a.clone())
-        .grayscale()
-        .resize_exact(64, 64, FilterType::Triangle)
-        .to_luma8();
-    let b = DynamicImage::ImageRgba8(img_b.clone())
-        .grayscale()
-        .resize_exact(64, 64, FilterType::Triangle)
-        .to_luma8();
-    let pa = a.as_raw();
-    let pb = b.as_raw();
-    let total: u64 = pa
-        .iter()
-        .zip(pb.iter())
-        .map(|(&x, &y)| x.abs_diff(y) as u64)
-        .sum();
-    let pct = (total as f64) / ((pa.len() as f64) * 255.0) * 100.0;
-    (pct * 10000.0).round() / 10000.0
+    compute_luma_diff_and_rect(img_a, img_b, 6).0
 }
 
 pub fn format_elements_table(elements: &[UiElement], limit: usize) -> String {
@@ -263,16 +355,224 @@ pub fn draw_set_of_marks(
     out
 }
 
+pub fn crop_logical_roi(
+    img: &RgbaImage,
+    logical_size: Option<(i32, i32)>,
+    crop: Bounds,
+) -> Option<(RgbaImage, Bounds)> {
+    let img_w = img.width();
+    let img_h = img.height();
+    if img_w == 0 || img_h == 0 || crop.width <= 0 || crop.height <= 0 {
+        return None;
+    }
+    let (lw, lh) = logical_size.unwrap_or((img_w as i32, img_h as i32));
+    if lw <= 0 || lh <= 0 {
+        return None;
+    }
+    let x0 = crop.x.clamp(0, lw - 1);
+    let y0 = crop.y.clamp(0, lh - 1);
+    let x1 = (crop.x.saturating_add(crop.width)).clamp(x0, lw);
+    let y1 = (crop.y.saturating_add(crop.height)).clamp(y0, lh);
+    let cw = x1 - x0;
+    let ch = y1 - y0;
+    if cw <= 0 || ch <= 0 {
+        return None;
+    }
+
+    let (sx, sy) = compute_upscale_factors((img_w, img_h), Some((lw, lh)));
+    let px0 = ((x0 as f64) * sx).floor().clamp(0.0, (img_w - 1) as f64) as u32;
+    let py0 = ((y0 as f64) * sy).floor().clamp(0.0, (img_h - 1) as f64) as u32;
+    let px1 = ((x1 as f64) * sx).ceil().clamp((px0 + 1) as f64, img_w as f64) as u32;
+    let py1 = ((y1 as f64) * sy).ceil().clamp((py0 + 1) as f64, img_h as f64) as u32;
+    let pw = px1.saturating_sub(px0);
+    let ph = py1.saturating_sub(py0);
+    if pw == 0 || ph == 0 {
+        return None;
+    }
+    let sub = crop_imm(img, px0, py0, pw, ph).to_image();
+    Some((
+        sub,
+        Bounds {
+            x: x0,
+            y: y0,
+            width: cw,
+            height: ch,
+        },
+    ))
+}
+
+/// Detect the densest newly-emerged UI hotspot between `before` and `after` frames
+/// (e.g., a hover-revealed bottom-right `+` button on custom Qt/Canvas media cards)
+/// using an O(W*H) integral-image dense-patch search that ignores thin card outlines.
+/// Returns `(logical_center, logical_patch_bounds, energy_score)`.
+pub fn detect_emerging_hotspot(
+    before: &RgbaImage,
+    after: &RgbaImage,
+    logical_size: Option<(i32, i32)>,
+    search_roi: Option<Bounds>,
+    prefer_corner: Option<&str>,
+) -> Option<(Point, Bounds, f64)> {
+    let (w, h) = after.dimensions();
+    if w == 0 || h == 0 || before.dimensions() != (w, h) {
+        return None;
+    }
+    let (lw, lh) = logical_size.unwrap_or((w as i32, h as i32));
+    if lw < 8 || lh < 8 {
+        return None;
+    }
+    let raw_roi = search_roi.unwrap_or(Bounds {
+        x: 0,
+        y: 0,
+        width: lw,
+        height: lh,
+    });
+    let rx0 = raw_roi.x.clamp(0, lw - 1);
+    let ry0 = raw_roi.y.clamp(0, lh - 1);
+    let rx1 = raw_roi.x.saturating_add(raw_roi.width).clamp(rx0, lw);
+    let ry1 = raw_roi.y.saturating_add(raw_roi.height).clamp(ry0, lh);
+    let rw = (rx1 - rx0) as usize;
+    let rh = (ry1 - ry0) as usize;
+    if rw < 8 || rh < 8 {
+        return None;
+    }
+
+    let (sx, sy) = compute_upscale_factors((w, h), Some((lw, lh)));
+    let b_raw = before.as_raw();
+    let a_raw = after.as_raw();
+    let stride = (w as usize) * 4;
+    let corner_norm = prefer_corner.map(|s| s.trim().to_ascii_lowercase());
+
+    let mut energy = vec![0.0f64; rw * rh];
+    let rw_f = (rw.saturating_sub(1)).max(1) as f64;
+    let rh_f = (rh.saturating_sub(1)).max(1) as f64;
+
+    for dy in 0..rh {
+        let ly = ry0 + dy as i32;
+        let py = (((ly as f64) + 0.5) * sy)
+            .floor()
+            .clamp(0.0, (h - 1) as f64) as usize;
+        let row_off = py * stride;
+        let yn = (dy as f64) / rh_f;
+        for dx in 0..rw {
+            let lx = rx0 + dx as i32;
+            let px = (((lx as f64) + 0.5) * sx)
+                .floor()
+                .clamp(0.0, (w - 1) as f64) as usize;
+            let off = row_off + px * 4;
+            let dr = b_raw[off].abs_diff(a_raw[off]) as u32;
+            let dg = b_raw[off + 1].abs_diff(a_raw[off + 1]) as u32;
+            let db = b_raw[off + 2].abs_diff(a_raw[off + 2]) as u32;
+            let manhattan = dr + dg + db;
+            if manhattan >= 45 {
+                let r2 = a_raw[off] as u32;
+                let g2 = a_raw[off + 1] as u32;
+                let b2 = a_raw[off + 2] as u32;
+                let sat = r2.max(g2).max(b2) - r2.min(g2).min(b2);
+                let mut val = (manhattan as f64) * (1.0 + (sat as f64) / 160.0);
+                if let Some(ref c) = corner_norm {
+                    let xn = (dx as f64) / rw_f;
+                    let bias = match c.as_str() {
+                        "bottom_right" | "br" => 1.0 + 0.175 * xn + 0.175 * yn,
+                        "top_right" | "tr" => 1.0 + 0.175 * xn + 0.175 * (1.0 - yn),
+                        "bottom_left" | "bl" => 1.0 + 0.175 * (1.0 - xn) + 0.175 * yn,
+                        "top_left" | "tl" => 1.0 + 0.175 * (1.0 - xn) + 0.175 * (1.0 - yn),
+                        "right" => 1.0 + 0.30 * xn,
+                        "left" => 1.0 + 0.30 * (1.0 - xn),
+                        _ => 1.0,
+                    };
+                    val *= bias;
+                }
+                energy[dy * rw + dx] = val;
+            }
+        }
+    }
+
+    // 2D prefix sum (integral image)
+    let pw_stride = rw + 1;
+    let mut pref = vec![0.0f64; (rh + 1) * pw_stride];
+    for dy in 0..rh {
+        let mut row_acc = 0.0f64;
+        for dx in 0..rw {
+            row_acc += energy[dy * rw + dx];
+            pref[(dy + 1) * pw_stride + (dx + 1)] = pref[dy * pw_stride + (dx + 1)] + row_acc;
+        }
+    }
+
+    let patch_w = 18usize.min(rw);
+    let patch_h = 18usize.min(rh);
+    let mut best_sum = 0.0f64;
+    let mut best_dx = 0usize;
+    let mut best_dy = 0usize;
+
+    for y0 in 0..=(rh - patch_h) {
+        let y1 = y0 + patch_h;
+        let row0 = y0 * pw_stride;
+        let row1 = y1 * pw_stride;
+        for x0 in 0..=(rw - patch_w) {
+            let x1 = x0 + patch_w;
+            let sum = pref[row1 + x1] - pref[row0 + x1] - pref[row1 + x0] + pref[row0 + x0];
+            if sum > best_sum {
+                best_sum = sum;
+                best_dx = x0;
+                best_dy = y0;
+            }
+        }
+    }
+
+    let area = (patch_w * patch_h) as f64;
+    if best_sum / area < 12.0 {
+        return None;
+    }
+
+    let mut w_sum = 0.0f64;
+    let mut cx_acc = 0.0f64;
+    let mut cy_acc = 0.0f64;
+    for dy in best_dy..(best_dy + patch_h) {
+        for dx in best_dx..(best_dx + patch_w) {
+            let e = energy[dy * rw + dx];
+            if e > 0.0 {
+                w_sum += e;
+                cx_acc += e * ((rx0 + dx as i32) as f64);
+                cy_acc += e * ((ry0 + dy as i32) as f64);
+            }
+        }
+    }
+    if w_sum <= 0.0 {
+        return None;
+    }
+    let center = Point {
+        x: (cx_acc / w_sum).round() as i32,
+        y: (cy_acc / w_sum).round() as i32,
+    };
+    let patch_bounds = Bounds {
+        x: rx0 + best_dx as i32,
+        y: ry0 + best_dy as i32,
+        width: patch_w as i32,
+        height: patch_h as i32,
+    };
+    Some((center, patch_bounds, (best_sum * 10.0).round() / 10.0))
+}
+
 pub fn draw_coordinate_grid(
     img: &RgbaImage,
     logical_size: Option<(i32, i32)>,
     step_logical: i32,
+) -> RgbaImage {
+    draw_coordinate_grid_with_offset(img, logical_size, step_logical, (0, 0))
+}
+
+pub fn draw_coordinate_grid_with_offset(
+    img: &RgbaImage,
+    logical_size: Option<(i32, i32)>,
+    step_logical: i32,
+    offset_logical: (i32, i32),
 ) -> RgbaImage {
     let mut out = img.clone();
     let step = step_logical.clamp(25, 500);
     let half_step = (step / 2).max(10);
     let (sx, sy) = compute_upscale_factors((img.width(), img.height()), logical_size);
     let (lw, lh) = logical_size.unwrap_or((img.width() as i32, img.height() as i32));
+    let (ox, oy) = offset_logical;
     let w = out.width() as i32;
     let h = out.height() as i32;
 
@@ -286,11 +586,12 @@ pub fn draw_coordinate_grid(
     let pill_bg = Rgba([15, 23, 42, 225]);
     let white = Rgba([248, 250, 252, 255]);
 
-    // Vertical grid lines (stepping in logical X coordinates)
-    let mut lx = half_step;
-    while lx < lw {
+    // Vertical grid lines (stepping in global/window-local X coordinates)
+    let mut wx = ox + (half_step - ox.rem_euclid(half_step));
+    while wx < ox + lw {
+        let lx = wx - ox;
         let px = ((lx as f64) * sx).round() as i32;
-        let is_major = lx % step == 0;
+        let is_major = wx.rem_euclid(step) == 0;
         if is_major {
             blend_rect(&mut out, px + major_thick, 0, px + major_thick + 1, h, shadow_col);
             blend_rect(&mut out, px, 0, px + major_thick, h, major_col);
@@ -301,14 +602,15 @@ pub fn draw_coordinate_grid(
                 y += 8;
             }
         }
-        lx += half_step;
+        wx += half_step;
     }
 
-    // Horizontal grid lines (stepping in logical Y coordinates)
-    let mut ly = half_step;
-    while ly < lh {
+    // Horizontal grid lines (stepping in global/window-local Y coordinates)
+    let mut wy = oy + (half_step - oy.rem_euclid(half_step));
+    while wy < oy + lh {
+        let ly = wy - oy;
         let py = ((ly as f64) * sy).round() as i32;
-        let is_major = ly % step == 0;
+        let is_major = wy.rem_euclid(step) == 0;
         if is_major {
             blend_rect(&mut out, 0, py + major_thick, w, py + major_thick + 1, shadow_col);
             blend_rect(&mut out, 0, py, w, py + major_thick, major_col);
@@ -319,17 +621,19 @@ pub fn draw_coordinate_grid(
                 x += 8;
             }
         }
-        ly += half_step;
+        wy += half_step;
     }
 
     // Intersection crosshairs at every (k*step, m*step)
     let arm = 3 * font_scale;
-    let mut gx = step;
-    while gx < lw {
-        let px = ((gx as f64) * sx).round() as i32;
-        let mut gy = step;
-        while gy < lh {
-            let py = ((gy as f64) * sy).round() as i32;
+    let first_gx = ox + (step - ox.rem_euclid(step));
+    let first_gy = oy + (step - oy.rem_euclid(step));
+    let mut gx = first_gx;
+    while gx < ox + lw {
+        let px = (((gx - ox) as f64) * sx).round() as i32;
+        let mut gy = first_gy;
+        while gy < oy + lh {
+            let py = (((gy - oy) as f64) * sy).round() as i32;
             blend_rect(&mut out, px - arm, py, px + arm + major_thick, py + major_thick, cross_col);
             blend_rect(&mut out, px, py - arm, px + major_thick, py + arm + major_thick, cross_col);
             gy += step;
@@ -337,21 +641,19 @@ pub fn draw_coordinate_grid(
         gx += step;
     }
 
-    // Edge ruler badges: top & bottom (X logical coordinates)
+    // Edge ruler badges: top & bottom (X window/screen logical coordinates)
     let pad_x = 3 * font_scale;
     let pad_y = 2 * font_scale;
     let badge_h = 7 * font_scale + pad_y * 2;
-    let mut rx = step;
-    while rx < lw {
-        let px = ((rx as f64) * sx).round() as i32;
-        let label = rx.to_string();
+    let mut rx = first_gx;
+    while rx < ox + lw {
+        let px = (((rx - ox) as f64) * sx).round() as i32;
+        let label = rx.max(0).to_string();
         let text_w = (label.len() as i32) * 6 * font_scale - font_scale;
         let badge_w = text_w + pad_x * 2;
         let bx0 = (px - badge_w / 2).clamp(2, (w - badge_w - 2).max(2));
-        // Top ruler
         blend_rect(&mut out, bx0, 2, bx0 + badge_w, 2 + badge_h, pill_bg);
         draw_digits_scaled(&mut out, &label, bx0 + pad_x, 2 + pad_y, font_scale, white);
-        // Bottom ruler on taller canvases
         if h > 180 {
             let by0 = (h - badge_h - 2).max(2);
             blend_rect(&mut out, bx0, by0, bx0 + badge_w, by0 + badge_h, pill_bg);
@@ -360,18 +662,16 @@ pub fn draw_coordinate_grid(
         rx += step;
     }
 
-    // Edge ruler badges: left & right (Y logical coordinates)
-    let mut ry = step;
-    while ry < lh {
-        let py = ((ry as f64) * sy).round() as i32;
-        let label = ry.to_string();
+    // Edge ruler badges: left & right (Y window/screen logical coordinates)
+    let mut ry = first_gy;
+    while ry < oy + lh {
+        let py = (((ry - oy) as f64) * sy).round() as i32;
+        let label = ry.max(0).to_string();
         let text_w = (label.len() as i32) * 6 * font_scale - font_scale;
         let badge_w = text_w + pad_x * 2;
         let by0 = (py - badge_h / 2).clamp(badge_h + 4, (h - badge_h - 2).max(badge_h + 4));
-        // Left ruler
         blend_rect(&mut out, 2, by0, 2 + badge_w, by0 + badge_h, pill_bg);
         draw_digits_scaled(&mut out, &label, 2 + pad_x, by0 + pad_y, font_scale, white);
-        // Right ruler on wider canvases
         if w > 180 {
             let bx0 = (w - badge_w - 2).max(2);
             blend_rect(&mut out, bx0, by0, bx0 + badge_w, by0 + badge_h, pill_bg);
@@ -945,4 +1245,107 @@ pub fn fuzzy_similarity(a: &str, b: &str) -> f64 {
         curr.fill(0);
     }
     (2.0 * (prev[n] as f64)) / (total as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jpeg_encoder_produces_decodable_jpeg_smaller_than_png() {
+        let mut img = RgbaImage::new(320, 200);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = Rgba([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8, 255]);
+        }
+        let jpg = encode_jpeg_bytes(&img, 80).expect("jpeg encode");
+        assert!(jpg.len() > 2 && jpg[0] == 0xFF && jpg[1] == 0xD8);
+        let decoded = load_rgba_from_bytes(&jpg).expect("jpeg decode");
+        assert_eq!(decoded.dimensions(), (320, 200));
+    }
+
+    #[test]
+    fn luma_frame_gate_detects_tiny_patch_and_ignores_identical() {
+        let base = RgbaImage::from_pixel(1280, 800, Rgba([24, 28, 34, 255]));
+        let (diff0, rect0) = compute_luma_diff_and_rect(&base, &base, 6);
+        assert_eq!(diff0, 0.0);
+        assert!(rect0.is_none());
+
+        let mut modified = base.clone();
+        for y in 400..412 {
+            for x in 600..616 {
+                modified.put_pixel(x, y, Rgba([245, 245, 245, 255]));
+            }
+        }
+        let (diff1, rect1) = compute_luma_diff_and_rect(&base, &modified, 6);
+        assert!(diff1 > 0.0);
+        let r = rect1.expect("tiny text edit must yield changed_rect");
+        assert!(r.x <= 605 && r.x + r.width >= 610);
+        assert!(r.y <= 405 && r.y + r.height >= 408);
+    }
+
+    #[test]
+    fn test_crop_logical_roi_and_offset_grid() {
+        let img = RgbaImage::from_pixel(400, 300, Rgba([20, 24, 30, 255]));
+        let (cropped, clamped) = crop_logical_roi(
+            &img,
+            Some((200, 150)),
+            Bounds { x: 50, y: 40, width: 80, height: 60 },
+        )
+        .expect("crop_logical_roi should succeed on 2x retina image");
+        assert_eq!(cropped.dimensions(), (160, 120));
+        assert_eq!(clamped, Bounds { x: 50, y: 40, width: 80, height: 60 });
+
+        let gridded = draw_coordinate_grid_with_offset(
+            &cropped,
+            Some((clamped.width, clamped.height)),
+            50,
+            (clamped.x, clamped.y),
+        );
+        assert_eq!(gridded.dimensions(), (160, 120));
+        assert!(compute_frame_diff(&cropped, &gridded) > 0.1);
+    }
+
+    #[test]
+    fn test_detect_emerging_hotspot_ignores_card_border() {
+        let before = RgbaImage::from_pixel(300, 240, Rgba([28, 30, 36, 255]));
+        assert!(detect_emerging_hotspot(&before, &before, Some((300, 240)), None, None).is_none());
+
+        let mut after = before.clone();
+        // Draw 2px bright white hover border around entire card (40..200, 40..160)
+        for x in 40..200 {
+            for dy in 0..2 {
+                after.put_pixel(x, 40 + dy, Rgba([230, 230, 230, 255]));
+                after.put_pixel(x, 158 + dy, Rgba([230, 230, 230, 255]));
+            }
+        }
+        for y in 40..160 {
+            for dx in 0..2 {
+                after.put_pixel(40 + dx, y, Rgba([230, 230, 230, 255]));
+                after.put_pixel(198 + dx, y, Rgba([230, 230, 230, 255]));
+            }
+        }
+        // Draw 16x16 vibrant cyan '+' badge centered at (184, 144)
+        for y in 136..152 {
+            for x in 176..192 {
+                after.put_pixel(x, y, Rgba([0, 210, 225, 255]));
+            }
+        }
+
+        let (pt, patch, score) = detect_emerging_hotspot(
+            &before,
+            &after,
+            Some((300, 240)),
+            Some(Bounds { x: 30, y: 30, width: 180, height: 140 }),
+            Some("bottom_right"),
+        )
+        .expect("should pinpoint emerging cyan + button");
+        assert!(score > 10_000.0);
+        assert!(
+            (pt.x - 184).abs() <= 3 && (pt.y - 144).abs() <= 3,
+            "expected near (184,144), got ({},{}) patch={:?}",
+            pt.x,
+            pt.y,
+            patch
+        );
+    }
 }

@@ -13,6 +13,8 @@ pub enum RefusalCode {
     TargetNotFound,
     FocusLost,
     UserIntervention,
+    ConfirmationRequired,
+    ProcessRecycled,
 }
 
 impl RefusalCode {
@@ -28,6 +30,8 @@ impl RefusalCode {
             Self::TargetNotFound => "target_not_found",
             Self::FocusLost => "focus_lost",
             Self::UserIntervention => "user_intervention",
+            Self::ConfirmationRequired => "confirmation_required",
+            Self::ProcessRecycled => "process_recycled",
         }
     }
 
@@ -39,6 +43,7 @@ impl RefusalCode {
                 | Self::BackgroundOccluded
                 | Self::TargetNotFound
                 | Self::FocusLost
+                | Self::ProcessRecycled
         )
     }
 
@@ -54,6 +59,8 @@ impl RefusalCode {
             "target_not_found" => Some(Self::TargetNotFound),
             "focus_lost" => Some(Self::FocusLost),
             "user_intervention" => Some(Self::UserIntervention),
+            "confirmation_required" => Some(Self::ConfirmationRequired),
+            "process_recycled" => Some(Self::ProcessRecycled),
             _ => None,
         }
     }
@@ -165,5 +172,23 @@ mod tests {
         let pu = parse_refusal_json(&u).expect("user_intervention must parse");
         assert_eq!(pu["error"]["code"], "user_intervention");
         assert_eq!(pu["error"]["retryable"], false);
+
+        let c = refusal_err(
+            RefusalCode::ConfirmationRequired,
+            "Pay button requires confirmation",
+            "Ask user then pass confirm=true",
+        );
+        let pc = parse_refusal_json(&c).expect("confirmation_required must parse");
+        assert_eq!(pc["error"]["code"], "confirmation_required");
+        assert_eq!(pc["error"]["retryable"], false);
+
+        let p = refusal_err(
+            RefusalCode::ProcessRecycled,
+            "PID reused",
+            "Re-inspect target",
+        );
+        let pp = parse_refusal_json(&p).expect("process_recycled must parse");
+        assert_eq!(pp["error"]["code"], "process_recycled");
+        assert_eq!(pp["error"]["retryable"], true);
     }
 }

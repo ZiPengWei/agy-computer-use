@@ -1,6 +1,6 @@
 # Agent Installation Runbook
 
-This runbook is written for **Antigravity**, **Codex**, **Claude Code**, and other local command-capable AI agents to install and verify **Computer Use (v2.5.2 Pure-Rust Zero-Dependency)** in one fast pass (no extra GitHub REST API pre-probing required — download `releases/latest/download/computer-use-plugin.zip` directly). **No Python, no Rust toolchain, no `.venv`, no external API keys**, and no modifications to the Antigravity application binary are required.
+This runbook is written for **Antigravity**, **Codex**, **Claude Code**, and other local command-capable AI agents to install and verify **Computer Use (v2.7.0 Pure-Rust Zero-Dependency)** in one fast pass (no extra GitHub REST API pre-probing required — download `releases/latest/download/computer-use-plugin.zip` directly). **No Python, no Rust toolchain, no `.venv`, no external API keys**, and no modifications to the Antigravity application binary are required.
 
 ---
 
@@ -77,7 +77,7 @@ The installer automatically:
 
 ### Step 4: Report to the user
 Summarize concisely:
-- Installed plugin version (e.g., `v2.5.2` Pure-Rust Zero-Dependency) and native binary path;
+- Installed plugin version (e.g., `v2.7.0` Pure-Rust Zero-Dependency) and native binary path;
 - Desktop permission readiness (if macOS permissions are still off, guide the user to **System Settings → Privacy & Security → Screen Recording & Accessibility** and enable **Antigravity**);
 - Provide the direct management link `[computer-use](customization://computer-use)` (never `plugin://`).
 

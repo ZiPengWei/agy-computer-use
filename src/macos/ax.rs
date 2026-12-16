@@ -129,6 +129,7 @@ pub const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 pub const K_CG_MOUSE_EVENT_WINDOW_NUMBER: u32 = 51;
 pub const K_CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER: u32 = 91;
 pub const K_CG_MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_THAT_CAN_HANDLE: u32 = 92;
+pub const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
 pub const K_CG_SCROLL_EVENT_UNIT_LINE: u32 = 1;
 
 pub const K_CG_EVENT_FLAG_MASK_SHIFT: u64 = 131_072;
@@ -179,8 +180,32 @@ extern "C" {
     pub fn CFGetTypeID(cf: CFTypeRef) -> usize;
     pub fn CFStringGetTypeID() -> usize;
     pub fn CFNumberGetTypeID() -> usize;
+    pub fn CFDataGetBytePtr(the_data: CFTypeRef) -> *const u8;
+    pub fn CFDataGetLength(the_data: CFTypeRef) -> isize;
     pub fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     pub fn CFRelease(cf: CFTypeRef);
+}
+
+#[link(name = "Carbon", kind = "framework")]
+extern "C" {
+    static kTISPropertyInputSourceID: CFStringRef;
+    static kTISPropertyUnicodeKeyLayoutData: CFStringRef;
+    fn TISCopyCurrentKeyboardLayoutInputSource() -> CFTypeRef;
+    fn TISCopyCurrentASCIICapableKeyboardLayoutInputSource() -> CFTypeRef;
+    fn TISGetInputSourceProperty(input_source: CFTypeRef, property_key: CFStringRef) -> *const c_void;
+    fn LMGetKbdType() -> u8;
+    fn UCKeyTranslate(
+        key_layout_ptr: *const c_void,
+        virtual_key_code: u16,
+        key_action: u16,
+        modifier_key_state: u32,
+        keyboard_type: u32,
+        key_translate_options: u32,
+        dead_key_state: *mut u32,
+        max_string_length: usize,
+        actual_string_length: *mut usize,
+        unicode_string: *mut u16,
+    ) -> i32;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -651,12 +676,25 @@ unsafe fn ax_has_action(elem: AXUIElementRef, target_action: &str) -> bool {
     found
 }
 
+/// Returns true if an AX element is a protected password/secure text field.
+/// Secure fields and their entire subtrees are strictly excluded from reading, listing, and actuation.
+pub unsafe fn is_secure_ax_element(elem: AXUIElementRef, raw_role: &str) -> bool {
+    if elem.is_null() {
+        return false;
+    }
+    raw_role == "AXSecureTextField" || ax_attr_str(elem, "AXSubrole") == "AXSecureTextField"
+}
+
 unsafe fn extract_descendant_text(elem: AXUIElementRef, max_depth: usize) -> String {
     unsafe fn walk_txt(el: AXUIElementRef, depth: usize, max_depth: usize, visited: &mut usize) -> String {
         if el.is_null() || depth > max_depth || *visited >= 36 {
             return String::new();
         }
         *visited += 1;
+        let r = ax_attr_str(el, "AXRole");
+        if is_secure_ax_element(el, &r) {
+            return String::new();
+        }
         for attr in ["AXTitle", "AXDescription", "AXValue", "AXFilename"] {
             let s = ax_attr_str(el, attr).trim().to_string();
             if !s.is_empty() {
@@ -985,7 +1023,7 @@ pub fn ax_scan_window_elements(
                 *ctx.visited += 1;
 
                 let raw_role = ax_attr_str(elem, "AXRole");
-                if is_skip_scan_role(&raw_role) {
+                if is_skip_scan_role(&raw_role) || is_secure_ax_element(elem, &raw_role) {
                     return;
                 }
 
@@ -1257,7 +1295,7 @@ pub fn ax_click_in_window(
             in_overlay: bool,
             st: &mut HitState,
         ) {
-            if st.visited >= 600 || depth > 14 || elem.is_null() {
+            if st.visited >= 1600 || depth > 28 || elem.is_null() {
                 return;
             }
             st.visited += 1;
@@ -1303,7 +1341,7 @@ pub fn ax_click_in_window(
             if !children_ref.is_null() {
                 let cnt = CFArrayGetCount(children_ref);
                 for i in 0..cnt {
-                    if st.visited >= 600 {
+                    if st.visited >= 1600 {
                         break;
                     }
                     let ch = CFArrayGetValueAtIndex(children_ref, i);
@@ -1324,12 +1362,61 @@ pub fn ax_click_in_window(
             best_depth: 0,
             visited: 0,
         };
-        let mut chain = Vec::new();
-        for &ov in &overlays {
-            walk_hit(ov, &mut chain, 0, true, &mut st);
+
+        // O(1) direct AX hit-test fast path: resolves deep Chromium/Electron WebUI popups
+        // and dense multi-tab browser windows without exhausting top-down tree traversal budgets.
+        let mut direct_hit: AXUIElementRef = ptr::null();
+        if AXUIElementCopyElementAtPosition(ax_app, gx as f32, gy as f32, &mut direct_hit) == 0
+            && !direct_hit.is_null()
+        {
+            let hit_wid = ax_element_window_id(direct_hit);
+            let wid_ok = window_id == 0
+                || !overlays.is_empty()
+                || hit_wid.map(|w| w as u64 == window_id).unwrap_or(true);
+            if wid_ok {
+                let mut rev_chain: Vec<AXUIElementRef> = Vec::with_capacity(6);
+                let mut cur = direct_hit;
+                let mut hit_secure = false;
+                for _ in 0..6 {
+                    if cur.is_null() {
+                        break;
+                    }
+                    let r = ax_attr_str(cur, "AXRole");
+                    if is_secure_ax_element(cur, &r) {
+                        hit_secure = true;
+                        break;
+                    }
+                    if r == "AXApplication" {
+                        break;
+                    }
+                    let next_parent = ax_copy_attr(cur, "AXParent");
+                    rev_chain.push(cur);
+                    cur = next_parent;
+                }
+                if !cur.is_null() {
+                    CFRelease(cur);
+                }
+                if hit_secure {
+                    for e in rev_chain {
+                        CFRelease(e);
+                    }
+                } else {
+                    rev_chain.reverse();
+                    st.best_chain = rev_chain;
+                }
+            } else {
+                CFRelease(direct_hit);
+            }
         }
-        if st.best_chain.is_empty() && !ax_win.is_null() {
-            walk_hit(ax_win, &mut chain, 0, false, &mut st);
+
+        if st.best_chain.is_empty() {
+            let mut chain = Vec::new();
+            for &ov in &overlays {
+                walk_hit(ov, &mut chain, 0, true, &mut st);
+            }
+            if st.best_chain.is_empty() && !ax_win.is_null() {
+                walk_hit(ax_win, &mut chain, 0, false, &mut st);
+            }
         }
 
         let max_control_area = 36_000.0;
@@ -1459,7 +1546,11 @@ pub fn ax_insert_text_in_window(
             } else {
                 ax_element_window_id(focused).map(|w| w as u64 == window_id).unwrap_or(false)
             };
-            if same_window && is_editable_role(&ax_attr_str(focused, "AXRole")) {
+            let focused_role = ax_attr_str(focused, "AXRole");
+            if same_window
+                && !is_secure_ax_element(focused, &focused_role)
+                && is_editable_role(&focused_role)
+            {
                 target_el = focused;
             } else {
                 CFRelease(focused);
@@ -1474,7 +1565,11 @@ pub fn ax_insert_text_in_window(
                         return ptr::null();
                     }
                     *visited += 1;
-                    if is_editable_role(&ax_attr_str(el, "AXRole")) {
+                    let r = ax_attr_str(el, "AXRole");
+                    if is_secure_ax_element(el, &r) {
+                        return ptr::null();
+                    }
+                    if is_editable_role(&r) {
                         return CFRetain(el);
                     }
                     let ch_ref = ax_copy_attr(el, "AXChildren");
@@ -1751,6 +1846,7 @@ pub fn post_mouse_to_pid(
         if ev.is_null() {
             return;
         }
+        CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, crate::safety::CUA_EVENT_TAG);
         if flags != 0 {
             CGEventSetFlags(ev, flags);
         }
@@ -1850,6 +1946,7 @@ pub fn post_physical_mouse(
         if ev.is_null() {
             return;
         }
+        CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, crate::safety::CUA_EVENT_TAG);
         if flags != 0 {
             CGEventSetFlags(ev, flags);
         }
@@ -1900,6 +1997,7 @@ pub fn post_scroll_to_pid(
             CFRelease(src as CFTypeRef);
         }
         if !ev.is_null() {
+            CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, crate::safety::CUA_EVENT_TAG);
             CGEventSetLocation(ev, CGPoint { x: gx, y: gy });
             if flags != 0 {
                 CGEventSetFlags(ev, flags);
@@ -1938,6 +2036,7 @@ pub fn post_physical_scroll(clicks: i32, horizontal: i32, flags: u64) {
             horizontal,
         );
         if !ev.is_null() {
+            CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, crate::safety::CUA_EVENT_TAG);
             if flags != 0 {
                 CGEventSetFlags(ev, flags);
             }
@@ -1954,10 +2053,10 @@ pub fn post_key_hold(
     flags: u64,
     use_physical: bool,
 ) -> Result<(), String> {
-    let code = keycode_for_name(key)
+    let (code, layer_flags) = resolve_key_stroke(key)
         .ok_or_else(|| format!("Unsupported key name on macOS: {key}"))?;
     let eff_flags = if down {
-        flags | modifier_flag_for_name(key).unwrap_or(0)
+        flags | layer_flags | modifier_flag_for_name(key).unwrap_or(0)
     } else {
         flags
     };
@@ -1980,6 +2079,7 @@ pub fn post_key_to_pid(pid: u32, keycode: u16, key_down: bool, flags: u64, unico
         if ev.is_null() {
             return;
         }
+        CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, crate::safety::CUA_EVENT_TAG);
         if flags != 0 {
             CGEventSetFlags(ev, flags);
         }
@@ -1999,6 +2099,7 @@ pub fn post_physical_key(keycode: u16, key_down: bool, flags: u64, unicode_char:
         if ev.is_null() {
             return;
         }
+        CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, crate::safety::CUA_EVENT_TAG);
         if flags != 0 {
             CGEventSetFlags(ev, flags);
         }
@@ -2010,6 +2111,158 @@ pub fn post_physical_key(keycode: u16, key_down: bool, flags: u64, unicode_char:
         CGEventPost(K_CG_HID_EVENT_TAP, ev);
         CFRelease(ev as CFTypeRef);
     }
+}
+
+/// Build a character -> `(virtual_keycode, extra_modifier_flags)` table using a layout probe.
+/// Main-keyboard codes are scanned before auxiliary/keypad codes across unshifted/Shift/Option layers
+/// so keypad symbols never shadow shifted punctuation on ISO/AZERTY/QWERTZ layouts.
+pub fn build_key_stroke_table<F>(probe: F) -> HashMap<char, (u16, u64)>
+where
+    F: Fn(u16, u32) -> Option<char>,
+{
+    const UC_SHIFT: u32 = 2; // (shiftKey >> 8) & 0xff
+    const UC_OPTION: u32 = 8; // (optionKey >> 8) & 0xff
+    let layers: [(u32, u64); 4] = [
+        (0, 0),
+        (UC_SHIFT, K_CG_EVENT_FLAG_MASK_SHIFT),
+        (UC_OPTION, K_CG_EVENT_FLAG_MASK_ALTERNATE),
+        (
+            UC_SHIFT | UC_OPTION,
+            K_CG_EVENT_FLAG_MASK_SHIFT | K_CG_EVENT_FLAG_MASK_ALTERNATE,
+        ),
+    ];
+    let mut main_codes: Vec<u16> = (0u16..=50).collect();
+    main_codes.push(93);
+    main_codes.push(94);
+    let aux_codes: Vec<u16> = (65u16..128).collect();
+
+    let mut out = HashMap::new();
+    for codes in [&main_codes, &aux_codes] {
+        for &(uc_mod, cg_flags) in &layers {
+            for &code in codes {
+                let Some(ch) = probe(code, uc_mod) else {
+                    continue;
+                };
+                if (ch as u32) < 0x20 {
+                    continue;
+                }
+                let lower = ch.to_lowercase().next().unwrap_or(ch);
+                out.entry(lower).or_insert((code, cg_flags));
+            }
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct CachedKeyboardLayout {
+    layout_id: String,
+    table: HashMap<char, (u16, u64)>,
+    warmed: bool,
+}
+
+static KEYBOARD_LAYOUT_CACHE: OnceLock<Mutex<CachedKeyboardLayout>> = OnceLock::new();
+
+fn keyboard_layout_cache() -> &'static Mutex<CachedKeyboardLayout> {
+    KEYBOARD_LAYOUT_CACHE.get_or_init(|| Mutex::new(CachedKeyboardLayout::default()))
+}
+
+unsafe fn table_for_tis_source(source: CFTypeRef, kbd_type: u32) -> HashMap<char, (u16, u64)> {
+    if source.is_null() {
+        return HashMap::new();
+    }
+    let data_ptr = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) as CFTypeRef;
+    if data_ptr.is_null() || CFDataGetLength(data_ptr) <= 0 {
+        return HashMap::new();
+    }
+    let layout_bytes = CFDataGetBytePtr(data_ptr) as *const c_void;
+    if layout_bytes.is_null() {
+        return HashMap::new();
+    }
+    const K_UC_KEY_ACTION_DOWN: u16 = 0;
+    const K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK: u32 = 1;
+    build_key_stroke_table(|code, uc_mod| {
+        let mut dead: u32 = 0;
+        let mut chars = [0u16; 4];
+        let mut actual_len: usize = 0;
+        let err = UCKeyTranslate(
+            layout_bytes,
+            code,
+            K_UC_KEY_ACTION_DOWN,
+            uc_mod,
+            kbd_type,
+            K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_MASK,
+            &mut dead,
+            chars.len(),
+            &mut actual_len,
+            chars.as_mut_ptr(),
+        );
+        if err != 0 || actual_len != 1 {
+            return None;
+        }
+        char::from_u32(chars[0] as u32)
+    })
+}
+
+/// Safely warm/refresh the macOS Carbon keyboard layout cache on the main thread.
+/// Never calls Carbon TIS APIs off the main thread (avoiding HIToolbox main-queue assertions).
+pub fn warm_keyboard_layout_on_main() {
+    let on_main = unsafe { libc::pthread_main_np() != 0 };
+    if !on_main {
+        return;
+    }
+    unsafe {
+        let kbd_type = LMGetKbdType() as u32;
+        let src = TISCopyCurrentKeyboardLayoutInputSource();
+        if src.is_null() {
+            return;
+        }
+        let id_ref = TISGetInputSourceProperty(src, kTISPropertyInputSourceID) as CFTypeRef;
+        let id = cfstr_to_string(id_ref);
+        if let Ok(cache) = keyboard_layout_cache().lock() {
+            if cache.warmed && cache.layout_id == id && !cache.table.is_empty() {
+                CFRelease(src);
+                return;
+            }
+        }
+        let mut next = table_for_tis_source(src, kbd_type);
+        CFRelease(src);
+
+        // Merge ASCII-capable layout fallback so CJK/Cyrillic IMEs still map Latin shortcuts (e.g. Cmd+C/Cmd+A).
+        let ascii_src = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
+        if !ascii_src.is_null() {
+            for (k, v) in table_for_tis_source(ascii_src, kbd_type) {
+                next.entry(k).or_insert(v);
+            }
+            CFRelease(ascii_src);
+        }
+
+        if let Ok(mut cache) = keyboard_layout_cache().lock() {
+            cache.layout_id = id;
+            cache.table = next;
+            cache.warmed = true;
+        }
+    }
+}
+
+/// Resolve a key name to `(virtual_keycode, extra_layer_flags)` using the user's live
+/// macOS keyboard layout for single-character keys (AZERTY/QWERTZ/ISO aware) and fixed
+/// codes for named keys (`return`, `tab`, arrows, F-keys, modifiers).
+pub fn resolve_key_stroke(key: &str) -> Option<(u16, u64)> {
+    let trimmed = key.trim();
+    let mut chars = trimmed.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next()) {
+        if (ch as u32) >= 0x20 {
+            warm_keyboard_layout_on_main();
+            let lower = ch.to_lowercase().next().unwrap_or(ch);
+            if let Ok(cache) = keyboard_layout_cache().lock() {
+                if let Some(&(code, flags)) = cache.table.get(&lower) {
+                    return Some((code, flags));
+                }
+            }
+        }
+    }
+    keycode_for_name(trimmed).map(|code| (code, 0))
 }
 
 pub fn keycode_for_name(key: &str) -> Option<u16> {
@@ -3674,6 +3927,28 @@ pub fn ax_act_in_window(
             target = best.el;
         }
 
+        let target_is_secure = !target.is_null() && {
+            let tr = ax_attr_str(target, "AXRole");
+            is_secure_ax_element(target, &tr)
+        };
+        if target_is_secure {
+            if !target.is_null() {
+                CFRelease(target);
+            }
+            if !ax_win.is_null() {
+                CFRelease(ax_win);
+            }
+            for ov in overlays {
+                CFRelease(ov);
+            }
+            CFRelease(ax_app);
+            return Err(refusal_err(
+                RefusalCode::PolicyDenied,
+                "Target is a protected password/secure text field; reading or modifying it via semantic AX is blocked",
+                "Ask the user to enter credentials manually (or use desktop_annotate to guide them)",
+            ));
+        }
+
         let res = match act.as_str() {
             "set_value" => {
                 let text = value.unwrap_or("");
@@ -3695,9 +3970,16 @@ pub fn ax_act_in_window(
                         -1
                     };
                     if rc == 0 {
-                        thread::sleep(Duration::from_millis(15));
-                        let after = ax_attr_str(target, "AXValue");
-                        let verified = role != "AXWebArea" && (after == text || after.contains(text));
+                        // Adaptive settle polling: returns immediately (<2ms) on native AppKit controls,
+                        // and waits up to 180ms in 8ms steps for async Chromium/Electron contenteditable fields.
+                        let deadline = Instant::now() + Duration::from_millis(180);
+                        let mut after = ax_attr_str(target, "AXValue");
+                        let mut verified = role != "AXWebArea" && (after == text || after.contains(text));
+                        while !verified && Instant::now() < deadline {
+                            thread::sleep(Duration::from_millis(8));
+                            after = ax_attr_str(target, "AXValue");
+                            verified = role != "AXWebArea" && (after == text || after.contains(text));
+                        }
                         Ok(AxActOutcome {
                             delivered_via: "ax_set_value".into(),
                             readback_value: Some(after),
@@ -3751,8 +4033,12 @@ pub fn ax_act_in_window(
                 if !target.is_null() {
                     let before = ax_attr_str(target, "AXValue");
                     if ax_perform(target, "AXPress") == 0 {
-                        thread::sleep(Duration::from_millis(15));
-                        let after = ax_attr_str(target, "AXValue");
+                        let deadline = Instant::now() + Duration::from_millis(48);
+                        let mut after = ax_attr_str(target, "AXValue");
+                        while after == before && Instant::now() < deadline {
+                            thread::sleep(Duration::from_millis(8));
+                            after = ax_attr_str(target, "AXValue");
+                        }
                         Ok(AxActOutcome {
                             delivered_via: "ax_toggle".into(),
                             readback_value: Some(after.clone()),
@@ -3890,5 +4176,22 @@ mod tests {
             evaluate_multi_window_key_safety(10, &[10, 20], None),
             Err(None)
         );
+    }
+
+    #[test]
+    fn key_stroke_table_maps_azerty_and_iso_punctuation() {
+        // Simulate an AZERTY layout: physical code 0 types 'q', code 12 types 'a',
+        // Shift+code 29 types '0', unshifted code 29 types 'à', keypad code 81 types '=' while Shift+code 44 types '='.
+        let tbl = build_key_stroke_table(|code, uc_mod| match (code, uc_mod) {
+            (0, 0) => Some('q'),
+            (12, 0) => Some('a'),
+            (44, 2) => Some('='),
+            (81, 0) => Some('='),
+            _ => None,
+        });
+        assert_eq!(tbl.get(&'q'), Some(&(0, 0)));
+        assert_eq!(tbl.get(&'a'), Some(&(12, 0)));
+        // Main-keyboard Shift+'=' must win over auxiliary keypad '='
+        assert_eq!(tbl.get(&'='), Some(&(44, K_CG_EVENT_FLAG_MASK_SHIFT)));
     }
 }

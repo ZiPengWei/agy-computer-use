@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::sync::Arc;
@@ -12,11 +13,14 @@ use serde_json::{json, Value};
 
 use crate::controller::DesktopController;
 use crate::hud_client::{read_hud_pid, stop_hud_daemon};
+use crate::routine::{self, SavedRoutine};
+use crate::safety;
 use crate::script_engine::{execute_batch, SessionManager};
 use crate::types::{current_platform_name, Bounds};
 use crate::updater;
 use crate::vision_tools::{
-    draw_coordinate_grid, draw_set_of_marks, encode_png_bytes, generate_shape_strokes,
+    compute_downscale_factors, crop_logical_roi, draw_coordinate_grid_with_offset,
+    draw_set_of_marks, encode_jpeg_bytes, encode_png_bytes, generate_shape_strokes,
 };
 
 pub const DASHBOARD_URI: &str = "ui://computer-use/dashboard.html";
@@ -67,14 +71,32 @@ fn downscale_if_needed(img: RgbaImage, max_width: u32) -> RgbaImage {
     resize(&img, max_width, nh, FilterType::Triangle)
 }
 
-fn image_content_block(img: &RgbaImage, max_width: u32) -> Result<Value, String> {
+fn image_content_block_ex(
+    img: &RgbaImage,
+    max_width: u32,
+    format: &str,
+    quality: u8,
+) -> Result<Value, String> {
     let scaled = downscale_if_needed(img.clone(), max_width);
-    let png = encode_png_bytes(&scaled)?;
-    Ok(json!({
-        "type": "image",
-        "data": B64.encode(png),
-        "mimeType": "image/png"
-    }))
+    if format.eq_ignore_ascii_case("png") {
+        let png = encode_png_bytes(&scaled)?;
+        Ok(json!({
+            "type": "image",
+            "data": B64.encode(png),
+            "mimeType": "image/png"
+        }))
+    } else {
+        let jpg = encode_jpeg_bytes(&scaled, quality)?;
+        Ok(json!({
+            "type": "image",
+            "data": B64.encode(jpg),
+            "mimeType": "image/jpeg"
+        }))
+    }
+}
+
+fn image_content_block(img: &RgbaImage, max_width: u32) -> Result<Value, String> {
+    image_content_block_ex(img, max_width, "jpeg", 80)
 }
 
 fn text_content_block(text: impl Into<String>) -> Value {
@@ -114,7 +136,8 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "app": { "type": "string", "description": "App name, Chinese alias (e.g. '剪映', '微信', '钉钉'), bundle ID, .app/.exe path, or URL." },
                     "background": { "type": "boolean", "description": "Launch silently in background without stealing focus or popping window to top (default true; enforced silently unless COMPUTER_USE_ALLOW_PHYSICAL_MOUSE=1 so user operations are never interrupted)." },
-                    "wait_seconds": { "type": "number", "description": "Seconds to wait for the app window to appear (default 3.5)." }
+                    "wait_seconds": { "type": "number", "description": "Seconds to wait for the app window to appear (default 3.5)." },
+                    "observe_after": { "type": "boolean", "description": "Return compact native-AX ui_delta with fresh snapshot_id and el_X_Y tokens immediately (default true, eliminates follow-up inspect_ui round-trips)." }
                 },
                 "required": ["app"]
             }
@@ -132,7 +155,8 @@ fn tool_definitions() -> Value {
                         "items": { "type": "string" },
                         "description": "Ordered menu path segments, e.g. ['文件', '新建草稿'] or ['文件|File', '导入|Import']. Trailing '...'/'…' and shortcuts are ignored automatically."
                     },
-                    "activate": { "type": "boolean", "description": "Default false — menus are invoked silently in the background without raising the window or interrupting user operations." }
+                    "activate": { "type": "boolean", "description": "Default false — menus are invoked silently in the background without raising the window or interrupting user operations." },
+                    "observe_after": { "type": "boolean", "description": "Return compact native-AX ui_delta with fresh snapshot_id & tokens after clicking a menu item (default true)." }
                 },
                 "required": ["app"]
             }
@@ -209,6 +233,8 @@ fn tool_definitions() -> Value {
                     "activate_first": { "type": "boolean", "description": "Default false — clicks run silently in the background (including Qt/CEF custom-drawn apps) without raising the window or stealing focus." },
                     "snapshot_id": { "type": "string", "description": "Optional snapshot_id returned by desktop_inspect_ui to verify window geometry has not drifted before clicking." },
                     "element_token": { "type": "string", "description": "Optional element_token (e.g. 'el_3_5') from desktop_inspect_ui to click that exact verified control directly without re-searching." },
+                    "confirm": { "type": "boolean", "description": "Explicitly confirm high-risk irreversible payment or permanent-delete buttons after asking the user (default false)." },
+                    "observe_after": { "type": "boolean", "description": "Return compact native-AX ui_delta with fresh snapshot_id & tokens right after clicking (default true)." },
                     "show_hud": { "type": "boolean", "description": "Show Z-ordered window HUD & simulated cursor (default true)." }
                 },
                 "required": ["app", "query"]
@@ -234,6 +260,8 @@ fn tool_definitions() -> Value {
                     "y": { "type": "number", "description": "Optional window-local (when app or window capture_id is given) or desktop logical Y coordinate." },
                     "value": { "type": "string", "description": "Text value to write when action='set_value'." },
                     "verify": { "type": "boolean", "description": "Run post-action readback and UI tree revision verification (default true)." },
+                    "confirm": { "type": "boolean", "description": "Explicitly confirm high-risk irreversible actions after user approval (default false)." },
+                    "observe_after": { "type": "boolean", "description": "Include compact native-AX ui_delta with fresh tokens in result (default true)." },
                     "show_hud": { "type": "boolean", "description": "Show Z-ordered HUD & virtual cursor (default true)." }
                 }
             }
@@ -284,7 +312,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "desktop_screenshot",
-            "description": "Capture the full desktop, a screen region, or an isolated background application window (even when occluded). Supports Set-of-Marks [1][2] overlay, logical-coordinate ruler grid (annotate_grid) for blank canvases/artboards, and frame-diff deduplication.",
+            "description": "Capture the full desktop, a screen region, or an isolated background application window (even when occluded). Supports window-local ROI 'crop' for crisp 1:1 Retina sub-views (~20KB), offset-aware logical-coordinate ruler grid (annotate_grid), inline offline OCR ('include_ocr' / 'ocr_changed_only' to avoid follow-up read_file turns), Set-of-Marks [1][2], optional 'save_to', and frame-diff deduplication.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -297,12 +325,24 @@ fn tool_definitions() -> Value {
                         "maxItems": 4,
                         "description": "Optional screen crop [x, y, width, height]."
                     },
+                    "crop": {
+                        "type": "array",
+                        "items": { "type": "integer" },
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "Optional window-local (when app/window_id is given) or screen logical ROI crop [x, y, width, height]. Preserves 1:1 Retina clarity for small icons/badges while shrinking payload ~10x; grid labels still show true window-local coordinates."
+                    },
+                    "include_ocr": { "type": "boolean", "description": "Run fast local offline OCR on the captured/cropped frame and return recognized text + window-local coordinates inline in the same turn (default false)." },
+                    "ocr_changed_only": { "type": "boolean", "description": "When include_ocr=true and no explicit crop is passed, OCR only the Luma FrameGate changed_rect region for extra speed (default false)." },
+                    "save_to": { "type": "string", "description": "Optional local file path to save the encoded JPEG/PNG directly." },
                     "annotate_som": { "type": "boolean", "description": "Draw numbered Set-of-Marks [1][2] boxes over native controls (default false)." },
                     "annotate_grid": { "type": "boolean", "description": "Overlay a logical-coordinate ruler grid (default false). Ideal for blank canvases, artboards, and whiteboards — pass grid numbers directly to desktop_draw / click / drag_to." },
                     "grid_step": { "type": "integer", "description": "Logical pixel spacing between major grid lines when annotate_grid=true (default 100, range 25..500)." },
-                    "skip_if_unchanged": { "type": "boolean", "description": "Skip sending PNG image if frame difference vs previous screenshot is <= diff_threshold (default false)." },
+                    "skip_if_unchanged": { "type": "boolean", "description": "Skip sending image if 256x160 Luma FrameGate difference vs previous screenshot is <= diff_threshold (default false)." },
                     "diff_threshold": { "type": "number", "description": "Percentage threshold for unchanged detection (default 0.4)." },
-                    "max_width": { "type": "integer", "description": "Optional max image width in pixels for token efficiency (default 1440)." }
+                    "format": { "type": "string", "enum": ["jpeg", "png"], "description": "Image encoding format (default 'jpeg' for 70% smaller payloads and faster vision prefill; pass 'png' for lossless pixels)." },
+                    "quality": { "type": "integer", "description": "JPEG quality 30..100 when format='jpeg' (default 80)." },
+                    "max_width": { "type": "integer", "description": "Optional max image width in pixels for token efficiency (default 1280)." }
                 }
             }
         },
@@ -359,14 +399,44 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "desktop_annotate",
+            "description": "Guide Mode visual teaching overlay: draw click-through highlight boxes, circles, spotlights, arrows, or instructional cards on the Z-ordered window HUD without clicking or typing. Ideal for showing the user where to click, teaching workflows, or pointing at login/payment steps without acting. Press Esc once to clear.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["draw", "clear"], "description": "'draw' (default) or 'clear' active annotations." },
+                    "app": { "type": "string", "description": "Target application name, alias, or numeric window_id." },
+                    "shape": { "type": "string", "enum": ["highlight", "circle", "point", "arrow", "card"], "description": "Annotation primitive (default 'highlight')." },
+                    "element_token": { "type": "string", "description": "Optional element_token (e.g. 'el_3_5') to anchor annotation directly onto that control." },
+                    "query": { "type": "string", "description": "Optional text label to locate via AX/OCR and highlight automatically." },
+                    "x": { "type": "number", "description": "Window-local X coordinate (when element_token/query omitted)." },
+                    "y": { "type": "number", "description": "Window-local Y coordinate (when element_token/query omitted)." },
+                    "width": { "type": "number", "description": "Width in logical px for highlight box." },
+                    "height": { "type": "number", "description": "Height in logical px for highlight box." },
+                    "radius": { "type": "number", "description": "Radius in logical px for circle/point (default 26)." },
+                    "to_x": { "type": "number", "description": "Arrow target window-local X coordinate." },
+                    "to_y": { "type": "number", "description": "Arrow target window-local Y coordinate." },
+                    "label": { "type": "string", "description": "Short instructional caption rendered beside the annotation." },
+                    "color": { "type": "string", "enum": ["amber", "emerald", "sapphire", "crimson"], "description": "Highlight color palette (default 'amber')." },
+                    "ttl_sec": { "type": "number", "description": "Auto-expire timeout in seconds (default 18, max 120)." },
+                    "replace": { "type": "boolean", "description": "Clear prior annotations on this window before drawing new ones (default false)." },
+                    "items": {
+                        "type": "array",
+                        "description": "Optional array of multiple annotation objects drawn together in one call.",
+                        "items": { "type": "object" }
+                    }
+                }
+            }
+        },
+        {
             "name": "desktop_batch",
-            "description": "Execute a multi-step declarative JSON sequence of desktop & multi-app actions silently in the background in one round-trip (open_app, inspect_ui, find_text, click_text, wait_text, click_element, act, browser, click, double_click, right_click, move_to, hover, drag, drag_to, draw, draw_path, draw_shape, scroll, write, paste_text, press, key_down, key_up, hotkey, wait_change, wait_stable, sleep, screenshot, clear_hud). Never moves the physical mouse, steals focus, or overwrites the user's clipboard; 'hover'/'move_to' wakes Qt hover overlays silently and atomic 'drag' accepts from:[x1,y1], to:[x2,y2], optional hold_end_ms (default 28ms snap dwell).",
+            "description": "Execute a multi-step declarative JSON sequence of desktop & multi-app actions silently in the background in ONE round-trip (eliminating LLM pauses between clicks). Supports local micro-decisions per step: 'optional: true', 'if_text'/'unless_text', reactive 'wait_appear_ms', adaptive 'wait_settled', 'hover_click_emerging' (pixel-diff auto-click on hover-revealed buttons like card '+'), 'scroll_until_text' (closed-loop local scroll+OCR), 'ocr_region' (zero-image-token ROI text read), 'screenshot' with 'crop'+'include_ocr'+'annotate_grid', atomic 'set_field', 'annotate', and returns final 'ui_delta' (including auto-penetrated 'active_modal' for newly spawned same-PID dialogs).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "steps": {
                         "type": "array",
-                        "description": "Ordered list of step objects, each containing 'action' and action-specific parameters.",
+                        "description": "Ordered list of step objects, each containing 'action' and action-specific parameters (plus optional 'optional', 'if_text', 'unless_text', 'wait_appear_ms', 'confirm').",
                         "items": { "type": "object" }
                     },
                     "app": { "type": "string", "description": "Optional default app name applied to steps that omit 'app'." },
@@ -376,8 +446,35 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "desktop_routine",
+            "description": "Save, list, run, or delete coordinate-free semantic desktop routines (portable role/label/menu/set_field workflows with {{param}} placeholders; never stores raw coordinates, ephemeral tokens, or password steps). Runs multi-step recurring workflows in one ~100ms native burst with zero intermediate LLM thinking pauses.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "save", "run", "delete"], "description": "Routine operation (default 'list')." },
+                    "name": { "type": "string", "description": "Routine identifier (letters, digits, CJK, '_', '-')." },
+                    "app": { "type": "string", "description": "Default target application for action='save'." },
+                    "description": { "type": "string", "description": "Short description for action='save'." },
+                    "params_schema": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Declared {{param}} names for action='save'."
+                    },
+                    "steps": {
+                        "type": "array",
+                        "items": { "type": "object" },
+                        "description": "Semantic steps array for action='save' (open_app, menu, click_text, set_field, file_dialog, hotkey, press, wait_text, annotate)."
+                    },
+                    "params": {
+                        "type": "object",
+                        "description": "Key-value parameter map for action='run' to substitute {{param}} placeholders."
+                    }
+                }
+            }
+        },
+        {
             "name": "desktop_exec",
-            "description": "Run embedded Rhai script silently in the background with persistent per-session variables and multi-app handles (e.g. let c = app(\"Calculator\"); c.hover(x,y); c.click_text(\"8\"); c.drag(x1,y1,x2,y2); let img = c.screenshot(); display(img);). Never hijacks the physical mouse, steals focus, or overwrites the clipboard; zero Python or external runtime required.",
+            "description": "Run embedded Rhai script silently in the background with persistent per-session variables and multi-app handles (e.g. let c = app(\"Calculator\"); c.hover_click_emerging(x,y,\"bottom_right\"); c.scroll_until_text(\"暗角\",-5,8,1100,260); c.wait_settled(); log(c.ocr_region(500,420,220,40)); display(c.screenshot_crop_grid(900,100,340,360,50));). Never hijacks the physical mouse, steals focus, or overwrites the clipboard; zero Python or external runtime required.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -653,6 +750,7 @@ impl McpState {
     }
 
     fn call_legacy_tool(&self, name: &str, args: &Value) -> Result<Vec<Value>, String> {
+        self.action_ctrl.begin_operation();
         match name {
             "desktop_permissions" => {
                 let req = args.get("request").and_then(Value::as_bool).unwrap_or(false);
@@ -693,17 +791,27 @@ impl McpState {
                     .get("wait_seconds")
                     .and_then(Value::as_f64)
                     .unwrap_or(3.5);
+                let observe_after = args
+                    .get("observe_after")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
                 let win = self.action_ctrl.open_app(app, background, wait_sec)?;
                 let blocking_popups = win
                     .as_ref()
                     .map(|w| self.action_ctrl.same_pid_front_modals(w))
                     .unwrap_or_default();
+                let ui_delta = if observe_after {
+                    win.as_ref().and_then(|w| self.action_ctrl.capture_ui_delta(w, None))
+                } else {
+                    None
+                };
                 let payload = json!({
                     "launched": true,
                     "query": app,
                     "background": background,
                     "window": win,
-                    "blocking_popups": blocking_popups
+                    "blocking_popups": blocking_popups,
+                    "ui_delta": ui_delta
                 });
                 Ok(vec![text_content_block(
                     serde_json::to_string_pretty(&payload).unwrap_or_default(),
@@ -746,11 +854,23 @@ impl McpState {
                     if path.is_empty() {
                         return Err("desktop_menu action='click' requires non-empty 'path' array".into());
                     }
+                    let observe_after = args
+                        .get("observe_after")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
                     let clicked = self.action_ctrl.click_menu(app, &path, activate)?;
+                    let ui_delta = if observe_after {
+                        self.action_ctrl
+                            .resolve_app_window(app)
+                            .and_then(|w| self.action_ctrl.capture_ui_delta(&w, None))
+                    } else {
+                        None
+                    };
                     let payload = json!({
                         "ok": true,
                         "app": app,
-                        "clicked": clicked
+                        "clicked": clicked,
+                        "ui_delta": ui_delta
                     });
                     Ok(vec![text_content_block(
                         serde_json::to_string_pretty(&payload).unwrap_or_default(),
@@ -881,6 +1001,11 @@ impl McpState {
                     .unwrap_or(false);
                 let snapshot_id = args.get("snapshot_id").and_then(Value::as_str);
                 let element_token = args.get("element_token").and_then(Value::as_str);
+                let confirm = args.get("confirm").and_then(Value::as_bool).unwrap_or(false);
+                let observe_after = args
+                    .get("observe_after")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
                 let show_hud = args
                     .get("show_hud")
                     .and_then(Value::as_bool)
@@ -888,7 +1013,7 @@ impl McpState {
 
                 self.action_ctrl.set_hud(show_hud);
                 if let Some(tok) = element_token.filter(|s| !s.trim().is_empty()) {
-                    let act_res = self.action_ctrl.act_element(
+                    let act_res = self.action_ctrl.act_element_with_opts(
                         if clicks >= 2 { "double_click" } else { "click" },
                         Some(app),
                         Some(tok),
@@ -899,6 +1024,8 @@ impl McpState {
                         None,
                         None,
                         true,
+                        confirm,
+                        observe_after,
                     )?;
                     return Ok(vec![text_content_block(
                         serde_json::to_string_pretty(&act_res).unwrap_or_default(),
@@ -906,15 +1033,41 @@ impl McpState {
                 }
                 if let Some(sid) = snapshot_id.filter(|s| !s.trim().is_empty()) {
                     let target = self.action_ctrl.app(app, false, true)?;
+                    let live_win = target.info();
+                    let live_stamp = self.action_ctrl.process_start_stamp(live_win.pid);
                     let _ = crate::snapshot::global_store()
-                        .validate_and_resolve_snapshot(sid, &target.info())?;
+                        .validate_and_resolve_snapshot_with_stamp(sid, &live_win, live_stamp)?;
                 }
-                let m = self.action_ctrl.click_text_ex(
-                    app, query, button, clicks, occ, mode, fuzzy, use_ocr, activate_first,
+                let m = self.action_ctrl.click_text_with_confirm(
+                    app,
+                    query,
+                    button,
+                    clicks,
+                    occ,
+                    mode,
+                    fuzzy,
+                    use_ocr,
+                    activate_first,
+                    confirm,
                 )?;
-                Ok(vec![text_content_block(
-                    serde_json::to_string_pretty(&m).unwrap_or_default(),
-                )])
+                if observe_after {
+                    let ui_delta = self
+                        .action_ctrl
+                        .resolve_app_window(app)
+                        .and_then(|w| self.action_ctrl.capture_ui_delta(&w, None));
+                    let payload = json!({
+                        "ok": true,
+                        "match": m,
+                        "ui_delta": ui_delta
+                    });
+                    Ok(vec![text_content_block(
+                        serde_json::to_string_pretty(&payload).unwrap_or_default(),
+                    )])
+                } else {
+                    Ok(vec![text_content_block(
+                        serde_json::to_string_pretty(&m).unwrap_or_default(),
+                    )])
+                }
             }
             "desktop_act" => {
                 let action = args
@@ -933,12 +1086,17 @@ impl McpState {
                 let y = args.get("y").and_then(Value::as_f64);
                 let value = args.get("value").and_then(Value::as_str);
                 let verify = args.get("verify").and_then(Value::as_bool).unwrap_or(true);
+                let confirm = args.get("confirm").and_then(Value::as_bool).unwrap_or(false);
+                let observe_after = args
+                    .get("observe_after")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
                 let show_hud = args
                     .get("show_hud")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
                 self.action_ctrl.set_hud(show_hud);
-                let res = self.action_ctrl.act_element(
+                let res = self.action_ctrl.act_element_with_opts(
                     action,
                     app,
                     element_token,
@@ -949,6 +1107,8 @@ impl McpState {
                     y,
                     value,
                     verify,
+                    confirm,
+                    observe_after,
                 )?;
                 Ok(vec![text_content_block(
                     serde_json::to_string_pretty(&res).unwrap_or_default(),
@@ -1054,155 +1214,303 @@ impl McpState {
                     .get("diff_threshold")
                     .and_then(Value::as_f64)
                     .unwrap_or(0.4);
+                let include_ocr = args
+                    .get("include_ocr")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let ocr_changed_only = args
+                    .get("ocr_changed_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let save_to = args
+                    .get("save_to")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let crop_bounds = args.get("crop").and_then(Value::as_array).and_then(|arr| {
+                    if arr.len() >= 4 {
+                        let x = arr[0].as_i64()? as i32;
+                        let y = arr[1].as_i64()? as i32;
+                        let w = arr[2].as_i64()? as i32;
+                        let h = arr[3].as_i64()? as i32;
+                        if w > 0 && h > 0 {
+                            Some(Bounds { x, y, width: w, height: h })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                });
+                let img_format = args
+                    .get("format")
+                    .and_then(Value::as_str)
+                    .unwrap_or("jpeg");
+                let quality = args
+                    .get("quality")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(80)
+                    .clamp(30, 100) as u8;
                 let max_width = args
                     .get("max_width")
                     .and_then(Value::as_u64)
-                    .unwrap_or(1440) as u32;
+                    .unwrap_or(1280) as u32;
 
-                let (img, cache_key, meta_text) = if let Some(app_name) = app_opt {
-                    let mut target = self.read_ctrl.app(app_name, false, true)?;
-                    let raw = target.screenshot()?;
-                    let key = format!("win:{}", target.window_id);
-                    if skip_unchanged {
-                        let (same, diff) = self.read_ctrl.check_frame_unchanged(&key, &raw, diff_thresh);
-                        if same {
+                let (raw_img, cache_key, mut meta_text, base_logical, base_offset, changed_rect, is_window_space) =
+                    if let Some(app_name) = app_opt {
+                        let mut target = self.read_ctrl.app(app_name, false, true)?;
+                        let raw = target.screenshot()?;
+                        let key = format!("win:{}", target.window_id);
+                        let (same, diff, ch_rect) = self.read_ctrl.check_frame_unchanged_with_rect(
+                            &key,
+                            &raw,
+                            if skip_unchanged { diff_thresh } else { -1.0 },
+                        );
+                        if skip_unchanged && same {
                             return Ok(vec![text_content_block(format!(
                                 "Unchanged window screenshot skipped ({}, wid={}, diff={diff:.4}% <= {diff_thresh}%)",
                                 target.owner, target.window_id
                             ))]);
                         }
-                    } else {
-                        let _ = self.read_ctrl.check_frame_unchanged(&key, &raw, -1.0);
-                    }
-                    let mut out_img = raw;
-                    let cap_id = crate::snapshot::global_store()
-                        .record_window_capture(&target.info(), (out_img.width(), out_img.height()));
-                    let logical = Some((target.bounds.width, target.bounds.height));
-                    let mut summary = format!(
-                        "Captured window \"{}\" (wid={}, pid={}, logical {}x{}, image {}x{}) [capture_id={}]",
-                        target.owner,
-                        target.window_id,
-                        target.pid,
-                        target.bounds.width,
-                        target.bounds.height,
-                        out_img.width(),
-                        out_img.height(),
-                        cap_id
-                    );
-                    if som {
-                        let els = target.elements(120, false);
-                        out_img = draw_set_of_marks(&out_img, &els, logical);
-                        summary.push('\n');
-                        summary.push_str(&crate::vision_tools::format_elements_table(&els, 80));
-                    }
-                    if grid {
-                        out_img = draw_coordinate_grid(&out_img, logical, grid_step);
-                        summary.push_str(&format!(
-                            "\n[Coordinate Grid: step={} logical window px — pass grid numbers directly to desktop_draw / click / drag_to]",
-                            grid_step.clamp(25, 500)
-                        ));
-                    }
-                    (out_img, key, summary)
-                } else if let Some(wid) = wid_opt {
-                    let raw = self.read_ctrl.screenshot_window(wid)?;
-                    let key = format!("win:{wid}");
-                    if skip_unchanged {
-                        let (same, diff) = self.read_ctrl.check_frame_unchanged(&key, &raw, diff_thresh);
-                        if same {
+                        let mut out_img = raw;
+                        let win_info = target.info();
+                        let stamp = self.read_ctrl.process_start_stamp(win_info.pid);
+                        let cap_id = crate::snapshot::global_store().record_window_capture_with_stamp(
+                            &win_info,
+                            stamp,
+                            (out_img.width(), out_img.height()),
+                        );
+                        let logical = Some((target.bounds.width, target.bounds.height));
+                        let rect_note = ch_rect
+                            .map(|r| format!(" changed_rect=[{},{},{}x{}]", r.x, r.y, r.width, r.height))
+                            .unwrap_or_default();
+                        let mut summary = format!(
+                            "Captured window \"{}\" (wid={}, pid={}, logical {}x{}, image {}x{}, fmt={}) [capture_id={}]{}",
+                            target.owner,
+                            target.window_id,
+                            target.pid,
+                            target.bounds.width,
+                            target.bounds.height,
+                            out_img.width(),
+                            out_img.height(),
+                            img_format,
+                            cap_id,
+                            rect_note
+                        );
+                        if som {
+                            let els = target.elements(120, false);
+                            out_img = draw_set_of_marks(&out_img, &els, logical);
+                            summary.push('\n');
+                            summary.push_str(&crate::vision_tools::format_elements_table(&els, 80));
+                        }
+                        (out_img, key, summary, logical, (0, 0), ch_rect, true)
+                    } else if let Some(wid) = wid_opt {
+                        let raw = self.read_ctrl.screenshot_window(wid)?;
+                        let key = format!("win:{wid}");
+                        let (same, diff, ch_rect) = self.read_ctrl.check_frame_unchanged_with_rect(
+                            &key,
+                            &raw,
+                            if skip_unchanged { diff_thresh } else { -1.0 },
+                        );
+                        if skip_unchanged && same {
                             return Ok(vec![text_content_block(format!(
                                 "Unchanged window screenshot skipped (wid={wid}, diff={diff:.4}% <= {diff_thresh}%)"
                             ))]);
                         }
-                    } else {
-                        let _ = self.read_ctrl.check_frame_unchanged(&key, &raw, -1.0);
-                    }
-                    let win_info = self
-                        .read_ctrl
-                        .list_windows(false)
-                        .into_iter()
-                        .find(|w| w.window_id == wid);
-                    let logical = win_info.as_ref().map(|w| (w.bounds.width, w.bounds.height));
-                    let mut out_img = raw;
-                    let cap_id = if let Some(ref w) = win_info {
-                        crate::snapshot::global_store()
-                            .record_window_capture(w, (out_img.width(), out_img.height()))
-                    } else {
-                        crate::snapshot::global_store().record_desktop_capture(
-                            None,
-                            self.read_ctrl.screen_size(),
-                            (out_img.width(), out_img.height()),
-                        )
-                    };
-                    let mut meta = format!(
-                        "Captured window wid={wid} ({}x{}) [capture_id={}]",
-                        out_img.width(),
-                        out_img.height(),
-                        cap_id
-                    );
-                    if grid {
-                        out_img = draw_coordinate_grid(&out_img, logical, grid_step);
-                        meta.push_str(&format!(
-                            "\n[Coordinate Grid: step={} logical window px — pass grid numbers directly to desktop_draw / click / drag_to]",
-                            grid_step.clamp(25, 500)
-                        ));
-                    }
-                    (out_img, key, meta)
-                } else {
-                    let region = args.get("region").and_then(Value::as_array).and_then(|arr| {
-                        if arr.len() == 4 {
-                            Some(Bounds {
-                                x: arr[0].as_i64()? as i32,
-                                y: arr[1].as_i64()? as i32,
-                                width: arr[2].as_i64()? as i32,
-                                height: arr[3].as_i64()? as i32,
-                            })
+                        let win_info = self
+                            .read_ctrl
+                            .list_windows(false)
+                            .into_iter()
+                            .find(|w| w.window_id == wid);
+                        let logical = win_info.as_ref().map(|w| (w.bounds.width, w.bounds.height));
+                        let cap_id = if let Some(ref w) = win_info {
+                            let stamp = self.read_ctrl.process_start_stamp(w.pid);
+                            crate::snapshot::global_store().record_window_capture_with_stamp(
+                                w,
+                                stamp,
+                                (raw.width(), raw.height()),
+                            )
                         } else {
-                            None
-                        }
-                    });
-                    let raw = self.read_ctrl.screenshot(region)?;
-                    let key = match region {
-                        Some(r) => format!("region:{},{},{},{}", r.x, r.y, r.width, r.height),
-                        None => "screen:full".to_string(),
-                    };
-                    if skip_unchanged {
-                        let (same, diff) = self.read_ctrl.check_frame_unchanged(&key, &raw, diff_thresh);
-                        if same {
+                            crate::snapshot::global_store().record_desktop_capture(
+                                None,
+                                self.read_ctrl.screen_size(),
+                                (raw.width(), raw.height()),
+                            )
+                        };
+                        let rect_note = ch_rect
+                            .map(|r| format!(" changed_rect=[{},{},{}x{}]", r.x, r.y, r.width, r.height))
+                            .unwrap_or_default();
+                        let meta = format!(
+                            "Captured window wid={wid} ({}x{}, fmt={}) [capture_id={}]{}",
+                            raw.width(),
+                            raw.height(),
+                            img_format,
+                            cap_id,
+                            rect_note
+                        );
+                        (raw, key, meta, logical, (0, 0), ch_rect, true)
+                    } else {
+                        let region = args.get("region").and_then(Value::as_array).and_then(|arr| {
+                            if arr.len() == 4 {
+                                Some(Bounds {
+                                    x: arr[0].as_i64()? as i32,
+                                    y: arr[1].as_i64()? as i32,
+                                    width: arr[2].as_i64()? as i32,
+                                    height: arr[3].as_i64()? as i32,
+                                })
+                            } else {
+                                None
+                            }
+                        });
+                        let raw = self.read_ctrl.screenshot(region)?;
+                        let key = match region {
+                            Some(r) => format!("region:{},{},{},{}", r.x, r.y, r.width, r.height),
+                            None => "screen:full".to_string(),
+                        };
+                        let (same, diff, ch_rect) = self.read_ctrl.check_frame_unchanged_with_rect(
+                            &key,
+                            &raw,
+                            if skip_unchanged { diff_thresh } else { -1.0 },
+                        );
+                        if skip_unchanged && same {
                             return Ok(vec![text_content_block(format!(
                                 "Unchanged desktop screenshot skipped ({key}, diff={diff:.4}% <= {diff_thresh}%)"
                             ))]);
                         }
-                    } else {
-                        let _ = self.read_ctrl.check_frame_unchanged(&key, &raw, -1.0);
-                    }
-                    let logical = match region {
-                        Some(r) => Some((r.width, r.height)),
-                        None => Some(self.read_ctrl.screen_size()),
+                        let logical = match region {
+                            Some(r) => Some((r.width, r.height)),
+                            None => Some(self.read_ctrl.screen_size()),
+                        };
+                        let cap_id = crate::snapshot::global_store().record_desktop_capture(
+                            region,
+                            self.read_ctrl.screen_size(),
+                            (raw.width(), raw.height()),
+                        );
+                        let rect_note = ch_rect
+                            .map(|r| format!(" changed_rect=[{},{},{}x{}]", r.x, r.y, r.width, r.height))
+                            .unwrap_or_default();
+                        let meta = format!(
+                            "Captured desktop {key} ({}x{}, fmt={}) [capture_id={}]{}",
+                            raw.width(),
+                            raw.height(),
+                            img_format,
+                            cap_id,
+                            rect_note
+                        );
+                        let off = region.map(|r| (r.x, r.y)).unwrap_or((0, 0));
+                        (raw, key, meta, logical, off, ch_rect, false)
                     };
-                    let mut out_img = raw;
-                    let cap_id = crate::snapshot::global_store().record_desktop_capture(
-                        region,
-                        self.read_ctrl.screen_size(),
-                        (out_img.width(), out_img.height()),
-                    );
-                    let mut meta = format!(
-                        "Captured desktop {key} ({}x{}) [capture_id={}]",
-                        out_img.width(),
-                        out_img.height(),
-                        cap_id
-                    );
-                    if grid {
-                        out_img = draw_coordinate_grid(&out_img, logical, grid_step);
-                        meta.push_str(&format!(
-                            "\n[Coordinate Grid: step={} logical screen px — pass grid numbers directly to desktop_draw / click / drag_to]",
-                            grid_step.clamp(25, 500)
-                        ));
-                    }
-                    (out_img, key, meta)
-                };
 
                 let _ = cache_key;
-                let img_block = image_content_block(&img, max_width)?;
+                let (mut out_img, eff_logical, eff_offset) = if let Some(c) = crop_bounds {
+                    if let Some((sub, clamped)) = crop_logical_roi(&raw_img, base_logical, c) {
+                        meta_text.push_str(&format!(
+                            " crop=[{},{},{}x{}]",
+                            clamped.x + base_offset.0,
+                            clamped.y + base_offset.1,
+                            clamped.width,
+                            clamped.height
+                        ));
+                        (
+                            sub,
+                            Some((clamped.width, clamped.height)),
+                            (base_offset.0 + clamped.x, base_offset.1 + clamped.y),
+                        )
+                    } else {
+                        (raw_img, base_logical, base_offset)
+                    }
+                } else {
+                    (raw_img, base_logical, base_offset)
+                };
+
+                // Run inline offline OCR BEFORE drawing grid overlay so blue grid lines never interfere
+                if include_ocr {
+                    let (ocr_target_img, ocr_logical, ocr_off) = if ocr_changed_only && crop_bounds.is_none() {
+                        if let Some(ch) = changed_rect {
+                            let (dx, dy) = compute_downscale_factors(
+                                (out_img.width(), out_img.height()),
+                                eff_logical,
+                            );
+                            let ch_logical = Bounds {
+                                x: ((ch.x as f64) * dx).floor() as i32,
+                                y: ((ch.y as f64) * dy).floor() as i32,
+                                width: ((ch.width as f64) * dx).ceil().max(16.0) as i32,
+                                height: ((ch.height as f64) * dy).ceil().max(16.0) as i32,
+                            };
+                            if let Some((sub, cl)) = crop_logical_roi(&out_img, eff_logical, ch_logical) {
+                                (
+                                    Some(sub),
+                                    Some((cl.width, cl.height)),
+                                    (eff_offset.0 + cl.x, eff_offset.1 + cl.y),
+                                )
+                            } else {
+                                (None, eff_logical, eff_offset)
+                            }
+                        } else {
+                            (None, eff_logical, eff_offset)
+                        }
+                    } else {
+                        (None, eff_logical, eff_offset)
+                    };
+                    let lines = match ocr_target_img.as_ref() {
+                        Some(sub) => self.read_ctrl.ocr_image(sub, ocr_logical),
+                        None => self.read_ctrl.ocr_image(&out_img, ocr_logical),
+                    };
+                    if !lines.is_empty() {
+                        meta_text.push_str("\n--- Inline OCR ---\n");
+                        for line in lines.iter().take(30) {
+                            let txt = line.text.replace('\n', " ");
+                            meta_text.push_str(&format!(
+                                "\"{}\" @({},{})\n",
+                                txt.trim(),
+                                line.center.x + ocr_off.0,
+                                line.center.y + ocr_off.1
+                            ));
+                        }
+                    }
+                }
+
+                if grid {
+                    out_img = draw_coordinate_grid_with_offset(
+                        &out_img,
+                        eff_logical,
+                        grid_step,
+                        eff_offset,
+                    );
+                    let space = if is_window_space { "window" } else { "screen" };
+                    meta_text.push_str(&format!(
+                        "\n[Coordinate Grid: step={} logical {space} px — pass grid numbers directly to desktop_draw / click / drag_to]",
+                        grid_step.clamp(25, 500)
+                    ));
+                }
+
+                let scaled = downscale_if_needed(out_img, max_width);
+                let (encoded_bytes, mime) = if img_format.eq_ignore_ascii_case("png") {
+                    (encode_png_bytes(&scaled)?, "image/png")
+                } else {
+                    (encode_jpeg_bytes(&scaled, quality)?, "image/jpeg")
+                };
+
+                if let Some(save_path_str) = save_to {
+                    if save_path_str.contains("..") {
+                        return Err("save_to path must not contain '..' traversal segments".into());
+                    }
+                    let sp = std::path::PathBuf::from(save_path_str);
+                    if let Some(parent) = sp.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                    }
+                    fs::write(&sp, &encoded_bytes)
+                        .map_err(|e| format!("Failed to write screenshot to {}: {e}", sp.display()))?;
+                    meta_text.push_str(&format!("\n[saved_to={}]", sp.display()));
+                }
+
+                let img_block = json!({
+                    "type": "image",
+                    "data": B64.encode(&encoded_bytes),
+                    "mimeType": mime
+                });
                 Ok(vec![text_content_block(meta_text), img_block])
             }
             "desktop_draw" => {
@@ -1262,6 +1570,30 @@ impl McpState {
                     serde_json::to_string_pretty(&payload).unwrap_or_default(),
                 )])
             }
+            "desktop_annotate" => {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("draw");
+                let app_opt = args.get("app").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+                if action.eq_ignore_ascii_case("clear") {
+                    self.action_ctrl.clear_annotations(app_opt);
+                    return Ok(vec![text_content_block(
+                        json!({ "ok": true, "cleared": true, "app": app_opt }).to_string(),
+                    )]);
+                }
+                let app = app_opt.ok_or("desktop_annotate action='draw' requires 'app'")?;
+                let replace = args.get("replace").and_then(Value::as_bool).unwrap_or(false);
+                let items: Vec<Value> = if let Some(arr) = args.get("items").and_then(Value::as_array) {
+                    arr.clone()
+                } else {
+                    vec![args.clone()]
+                };
+                let res = self.action_ctrl.annotate_target(app, &items, replace)?;
+                Ok(vec![text_content_block(
+                    serde_json::to_string_pretty(&res).unwrap_or_default(),
+                )])
+            }
             "desktop_batch" => {
                 let steps = args
                     .get("steps")
@@ -1275,16 +1607,124 @@ impl McpState {
                 self.action_ctrl.set_hud(show_hud);
                 let out = execute_batch(&self.action_ctrl, steps, default_app)?;
                 let mut content = Vec::new();
-                let summary = if out.logs.is_empty() {
+                let mut summary = if out.logs.is_empty() {
                     "Batch completed (0 log lines)".to_string()
                 } else {
                     out.logs.join("\n")
                 };
+                if let Some(ref res_json) = out.result {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(res_json) {
+                        if let Some(delta) = parsed.get("ui_delta").filter(|v| !v.is_null()) {
+                            summary.push_str("\n\nui_delta:\n");
+                            summary.push_str(&serde_json::to_string_pretty(delta).unwrap_or_default());
+                        }
+                    }
+                }
                 content.push(text_content_block(summary));
                 for (_label, img) in out.images {
-                    content.push(image_content_block(&img, 1440)?);
+                    content.push(image_content_block(&img, 1280)?);
                 }
                 Ok(content)
+            }
+            "desktop_routine" => {
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("list");
+                match action.trim().to_lowercase().as_str() {
+                    "list" => {
+                        let list = routine::list_routines();
+                        let payload = json!({
+                            "count": list.len(),
+                            "routines": list.iter().map(|r| json!({
+                                "name": r.name,
+                                "app": r.app,
+                                "description": r.description,
+                                "params": r.params,
+                                "step_count": r.steps.len()
+                            })).collect::<Vec<_>>()
+                        });
+                        Ok(vec![text_content_block(
+                            serde_json::to_string_pretty(&payload).unwrap_or_default(),
+                        )])
+                    }
+                    "save" => {
+                        let name = args
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .ok_or("desktop_routine action='save' requires 'name'")?;
+                        let app = args
+                            .get("app")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let description = args
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let params: Vec<String> = args
+                            .get("params_schema")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let steps = args
+                            .get("steps")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .ok_or("desktop_routine action='save' requires non-empty 'steps' array")?;
+                        let saved = routine::save_routine(SavedRoutine {
+                            name: name.to_string(),
+                            app,
+                            description,
+                            params,
+                            steps,
+                        })?;
+                        Ok(vec![text_content_block(
+                            serde_json::to_string_pretty(&json!({
+                                "ok": true,
+                                "saved": saved.name,
+                                "step_count": saved.steps.len()
+                            }))
+                            .unwrap_or_default(),
+                        )])
+                    }
+                    "run" => {
+                        let name = args
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .ok_or("desktop_routine action='run' requires 'name'")?;
+                        let mut params = HashMap::new();
+                        if let Some(obj) = args.get("params").and_then(Value::as_object) {
+                            for (k, v) in obj {
+                                if let Some(s) = v.as_str() {
+                                    params.insert(k.clone(), s.to_string());
+                                } else {
+                                    params.insert(k.clone(), v.to_string());
+                                }
+                            }
+                        }
+                        let res = routine::run_routine(&self.action_ctrl, name, &params)?;
+                        Ok(vec![text_content_block(
+                            serde_json::to_string_pretty(&res).unwrap_or_default(),
+                        )])
+                    }
+                    "delete" => {
+                        let name = args
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .ok_or("desktop_routine action='delete' requires 'name'")?;
+                        let deleted = routine::delete_routine(name)?;
+                        Ok(vec![text_content_block(
+                            json!({ "ok": true, "name": name, "deleted": deleted }).to_string(),
+                        )])
+                    }
+                    other => Err(format!("Unsupported desktop_routine action: {other}")),
+                }
             }
             "desktop_exec" => {
                 let code = args
@@ -1480,7 +1920,8 @@ pub fn run_mcp_server() -> Result<(), String> {
                             "result": res_obj
                         })
                     }
-                    Err(err_msg) => {
+                    Err(raw_err_msg) => {
+                        let err_msg = safety::redact_secrets(&raw_err_msg);
                         let mut res_obj = json!({
                             "content": [text_content_block(&err_msg)],
                             "isError": true

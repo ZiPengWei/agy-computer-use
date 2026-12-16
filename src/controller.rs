@@ -1,21 +1,28 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
-use crate::hud_client::{read_hud_pid, HudClient};
+use crate::hud_client::{
+    check_and_consume_emergency_stop, current_epoch_ms, read_hud_pid, HudAnnotationItem, HudClient,
+};
+use crate::refusal::{refusal_err, RefusalCode};
+use crate::safety;
 use crate::types::{
     ActiveApp, Bounds, FileDialogResult, IconMatch, MenuItemInfo, OcrLine, Permissions, Point,
     ShellOutput, TextMatch, UiElement, WindowInfo,
 };
 use crate::vision_tools::{
-    compute_frame_diff, draw_set_of_marks, find_icon_template, format_elements_table,
-    fuzzy_similarity, load_rgba_from_path, normalize_text,
+    compute_frame_diff, compute_luma_diff_and_rect, crop_logical_roi, detect_emerging_hotspot,
+    draw_set_of_marks, find_icon_template, format_elements_table, fuzzy_similarity,
+    load_rgba_from_path, normalize_text,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +58,8 @@ pub struct ActResult {
     pub verified_change: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_snapshot_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ui_delta: Option<Value>,
 }
 
 #[allow(dead_code)]
@@ -92,6 +101,10 @@ mod plat {
 
     pub fn active_app() -> ActiveApp {
         macos::active_app()
+    }
+
+    pub fn process_start_stamp(pid: u32) -> Option<(u64, u64)> {
+        macos::process_start_stamp(pid)
     }
 
     pub fn list_windows(on_screen_only: bool, hud_pid: u32) -> Vec<WindowInfo> {
@@ -373,17 +386,17 @@ mod plat {
         if !use_physical {
             ax::ensure_background_key_target_safe(pid, window_id)?;
         }
-        let code = ax::keycode_for_name(key)
+        let (code, layer_flags) = ax::resolve_key_stroke(key)
             .ok_or_else(|| format!("Unsupported key name on macOS: {key}"))?;
-        let flags = ax::modifier_flag_for_name(key).unwrap_or(0);
+        let flags = layer_flags | ax::modifier_flag_for_name(key).unwrap_or(0);
         for i in 0..presses.max(1) {
             if use_physical {
                 ax::post_physical_key(code, true, flags, None);
-                thread::sleep(Duration::from_millis(18));
+                thread::sleep(Duration::from_millis(14));
                 ax::post_physical_key(code, false, 0, None);
             } else {
                 ax::post_key_to_pid(pid, code, true, flags, None);
-                thread::sleep(Duration::from_millis(18));
+                thread::sleep(Duration::from_millis(14));
                 ax::post_key_to_pid(pid, code, false, 0, None);
             }
             if i + 1 < presses {
@@ -409,18 +422,18 @@ mod plat {
             ax::ensure_background_key_target_safe(pid, window_id)?;
         }
         let mut flags = 0u64;
-        let mut non_mods: Vec<u16> = Vec::new();
-        let mut mod_codes: Vec<u16> = Vec::new();
+        let mut non_mods: Vec<(u16, u64)> = Vec::new();
+        let mut mod_codes: Vec<(u16, u64)> = Vec::new();
         for k in keys {
             if let Some(fl) = ax::modifier_flag_for_name(k) {
                 flags |= fl;
-                if let Some(c) = ax::keycode_for_name(k) {
-                    mod_codes.push(c);
+                if let Some((c, _)) = ax::resolve_key_stroke(k) {
+                    mod_codes.push((c, 0));
                 }
             } else {
-                let code = ax::keycode_for_name(k)
+                let (code, layer_fl) = ax::resolve_key_stroke(k)
                     .ok_or_else(|| format!("Unsupported hotkey key on macOS: {k}"))?;
-                non_mods.push(code);
+                non_mods.push((code, layer_fl));
             }
         }
 
@@ -430,15 +443,16 @@ mod plat {
             non_mods
         };
 
-        for &code in &target_codes {
+        for &(code, layer_fl) in &target_codes {
+            let eff = flags | layer_fl;
             if use_physical {
-                ax::post_physical_key(code, true, flags, None);
-                thread::sleep(Duration::from_millis(20));
-                ax::post_physical_key(code, false, flags, None);
+                ax::post_physical_key(code, true, eff, None);
+                thread::sleep(Duration::from_millis(16));
+                ax::post_physical_key(code, false, eff, None);
             } else {
-                ax::post_key_to_pid(pid, code, true, flags, None);
-                thread::sleep(Duration::from_millis(20));
-                ax::post_key_to_pid(pid, code, false, flags, None);
+                ax::post_key_to_pid(pid, code, true, eff, None);
+                thread::sleep(Duration::from_millis(16));
+                ax::post_key_to_pid(pid, code, false, eff, None);
             }
         }
         Ok(())
@@ -541,6 +555,10 @@ mod plat {
 
     pub fn active_app() -> ActiveApp {
         windows::active_app()
+    }
+
+    pub fn process_start_stamp(pid: u32) -> Option<(u64, u64)> {
+        windows::process_start_stamp(pid)
     }
 
     pub fn list_windows(on_screen_only: bool, hud_pid: u32) -> Vec<WindowInfo> {
@@ -1009,6 +1027,7 @@ struct DesktopState {
 pub struct DesktopController {
     pub hud: HudClient,
     state: Mutex<DesktopState>,
+    op_started_epoch_ms: AtomicU64,
 }
 
 impl DesktopController {
@@ -1020,13 +1039,25 @@ impl DesktopController {
                 use_physical_mouse: false,
                 smooth_move: true,
                 failsafe: true,
-                pause_ms: 10,
+                pause_ms: 4,
                 virtual_cursor: ((sw as f64) * 0.5, (sh as f64) * 0.5),
                 window_cursors: HashMap::new(),
                 last_obs_by_key: HashMap::new(),
                 bound_target: None,
             }),
+            op_started_epoch_ms: AtomicU64::new(current_epoch_ms() as u64),
         })
+    }
+
+    /// Snapshot the current wall-clock epoch at the start of an MCP/CLI/batch operation so
+    /// a double-Esc press during execution aborts immediately without blocking future tasks.
+    pub fn begin_operation(&self) {
+        self.op_started_epoch_ms
+            .store(current_epoch_ms() as u64, Ordering::Relaxed);
+    }
+
+    pub fn process_start_stamp(&self, pid: u32) -> Option<(u64, u64)> {
+        plat::process_start_stamp(pid)
     }
 
     fn remember_bound_target(&self, pid: u32, window_id: u64) {
@@ -1076,7 +1107,7 @@ impl DesktopController {
         self.state
             .lock()
             .map(|s| (s.use_physical_mouse, s.smooth_move, s.failsafe, s.pause_ms))
-            .unwrap_or((false, true, true, 10))
+            .unwrap_or((false, true, true, 4))
     }
 
     pub fn check_failsafe(&self) -> Result<(), String> {
@@ -1084,9 +1115,21 @@ impl DesktopController {
         if !failsafe {
             return Ok(());
         }
+        let op_start = self.op_started_epoch_ms.load(Ordering::Relaxed);
+        if let Some(reason) = check_and_consume_emergency_stop(op_start.saturating_sub(1200) as u128) {
+            return Err(refusal_err(
+                RefusalCode::UserIntervention,
+                format!("Emergency stop triggered by user ({reason})"),
+                "All held keys and drags were rolled back; wait for user instructions before resuming",
+            ));
+        }
         let pt = plat::physical_position();
         if pt.x <= 4 && pt.y <= 4 {
-            return Err("Emergency fail-safe triggered: physical cursor at top-left corner (<=4, <=4)".into());
+            return Err(refusal_err(
+                RefusalCode::UserIntervention,
+                "Emergency fail-safe triggered: physical cursor at top-left corner (<=4, <=4)",
+                "Wait for user instructions before resuming",
+            ));
         }
         Ok(())
     }
@@ -1147,8 +1190,12 @@ impl DesktopController {
         self.check_failsafe()?;
         let trimmed = app_name.trim();
         let is_url = trimmed.starts_with("http://") || trimmed.starts_with("https://");
+        let is_explicit_path = trimmed.ends_with(".app")
+            || trimmed.ends_with(".exe")
+            || trimmed.contains('/')
+            || trimmed.contains('\\');
         let eff_background = background || !physical_mouse_allowed_by_env();
-        if eff_background && !is_url {
+        if eff_background && !is_url && !is_explicit_path {
             if let Some(existing) = self.resolve_app_window(trimmed) {
                 self.remember_bound_target(existing.pid, existing.window_id);
                 if self.hud.is_enabled() {
@@ -1164,10 +1211,18 @@ impl DesktopController {
             }
         }
         plat::open_app(app_name, eff_background)?;
+        let lookup_key = if is_explicit_path {
+            std::path::Path::new(trimmed)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(trimmed)
+        } else {
+            trimmed
+        };
         let deadline = Instant::now() + Duration::from_secs_f64(wait_sec.max(0.0));
         let mut found = None;
         while Instant::now() <= deadline {
-            if let Some(win) = self.resolve_app_window(app_name) {
+            if let Some(win) = self.resolve_app_window(lookup_key) {
                 found = Some(win);
                 break;
             }
@@ -1216,20 +1271,7 @@ impl DesktopController {
     }
 
     pub fn same_pid_front_modals(&self, target: &WindowInfo) -> Vec<WindowInfo> {
-        if target.pid == 0 || target.z_index < 0 {
-            return Vec::new();
-        }
-        self.list_windows(true)
-            .into_iter()
-            .filter(|w| {
-                w.pid == target.pid
-                    && w.window_id != target.window_id
-                    && w.z_index >= 0
-                    && w.z_index < target.z_index
-                    && w.bounds.width >= 80
-                    && w.bounds.height >= 40
-            })
-            .collect()
+        filter_same_pid_front_modals(target, &self.list_windows(true))
     }
 
     pub fn quit_app(&self, app_name: &str) -> Result<String, String> {
@@ -1247,6 +1289,7 @@ impl DesktopController {
     }
 
     pub fn run_shell(&self, command: &str) -> Result<ShellOutput, String> {
+        safety::check_terminal_command_safety(command)?;
         plat::run_shell(command)
     }
 
@@ -1262,25 +1305,182 @@ impl DesktopController {
         plat::ocr_image(img, logical_size)
     }
 
+    #[allow(dead_code)]
     pub fn check_frame_unchanged(
         &self,
         key: &str,
         img: &RgbaImage,
         threshold: f64,
     ) -> (bool, f64) {
+        let (unchanged, diff, _) = self.check_frame_unchanged_with_rect(key, img, threshold);
+        (unchanged, diff)
+    }
+
+    pub fn check_frame_unchanged_with_rect(
+        &self,
+        key: &str,
+        img: &RgbaImage,
+        threshold: f64,
+    ) -> (bool, f64, Option<Bounds>) {
         let Ok(mut st) = self.state.lock() else {
-            return (false, 100.0);
+            return (false, 100.0, None);
         };
         if let Some(prev) = st.last_obs_by_key.get(key) {
-            let diff = compute_frame_diff(prev, img);
+            let (diff, rect) = compute_luma_diff_and_rect(prev, img, 6);
             if diff <= threshold {
-                return (true, diff);
+                return (true, diff, rect);
             }
             st.last_obs_by_key.insert(key.to_string(), img.clone());
-            return (false, diff);
+            return (false, diff, rect);
         }
         st.last_obs_by_key.insert(key.to_string(), img.clone());
-        (false, 100.0)
+        (false, 100.0, None)
+    }
+
+    /// Capture a fast, compact native-AX `ui_delta` snapshot immediately after an action
+    /// (~8-20ms, zero OCR, zero screenshots) so the LLM immediately receives fresh `snapshot_id`,
+    /// blocking popup alerts, and `el_X_Y` tokens without wasting another round-trip on `inspect_ui`.
+    pub fn capture_ui_delta(
+        &self,
+        win: &WindowInfo,
+        prev_elements: Option<&[UiElement]>,
+    ) -> Option<Value> {
+        if win.pid == 0 || win.window_id == 0 || plat::is_zero_ax_window(win.window_id) {
+            return None;
+        }
+        let mut post_els =
+            plat::scan_window_elements(win.pid, win.window_id, win.bounds, 64, false);
+        let stamp = plat::process_start_stamp(win.pid);
+        let (snap_id, rev) =
+            crate::snapshot::global_store().record_snapshot_with_stamp(win, stamp, &mut post_els);
+        Some(self.build_ui_delta_json(win, &snap_id, &rev, &post_els, prev_elements))
+    }
+
+    fn build_ui_delta_json(
+        &self,
+        win: &WindowInfo,
+        snapshot_id: &str,
+        tree_revision: &str,
+        post_els: &[UiElement],
+        prev_elements: Option<&[UiElement]>,
+    ) -> Value {
+        let front_modals = self.same_pid_front_modals(win);
+        let modals: Vec<Value> = front_modals
+            .iter()
+            .take(3)
+            .map(|m| {
+                json!({
+                    "window_id": m.window_id,
+                    "title": m.title,
+                    "layer": m.layer,
+                    "bounds": m.bounds
+                })
+            })
+            .collect();
+
+        let format_compact = |el: &UiElement| -> String {
+            let lbl = el.label.replace('\n', " ").trim().to_string();
+            let val = el.value.replace('\n', " ").trim().to_string();
+            let mut s = format!("[{}] {}", el.id, el.role);
+            if !lbl.is_empty() {
+                s.push_str(&format!(" \"{lbl}\""));
+            }
+            if !val.is_empty() && val != lbl {
+                let sv: String = val.chars().take(32).collect();
+                s.push_str(&format!(" val=\"{sv}\""));
+            }
+            s.push_str(&format!(" @({},{})", el.center.x, el.center.y));
+            if !el.token.is_empty() {
+                s.push_str(&format!(" (token={})", el.token));
+            }
+            s
+        };
+
+        // Auto-penetrate topmost same-PID floating/modal child window (e.g., Export / Save / Sheet
+        // dialogs at macOS layer=8 or Windows owned dialogs) so the caller immediately gets live
+        // tokens and OCR preview without extra desktop_windows + desktop_inspect_ui turns.
+        let active_modal: Option<Value> = front_modals.first().map(|m| {
+            let mut m_els = plat::scan_window_elements(m.pid, m.window_id, m.bounds, 32, true);
+            let m_stamp = plat::process_start_stamp(m.pid);
+            let (m_snap_id, m_rev) = crate::snapshot::global_store()
+                .record_snapshot_with_stamp(m, m_stamp, &mut m_els);
+            let m_controls: Vec<String> = m_els.iter().take(16).map(format_compact).collect();
+            let human_btn_count = m_els
+                .iter()
+                .filter(|e| {
+                    e.role != "Text"
+                        && !e.label.is_empty()
+                        && !e.label.starts_with("automation")
+                        && !e.label.ends_with("Btn")
+                })
+                .count();
+            let mut ocr_preview: Vec<String> = Vec::new();
+            if human_btn_count < 4 {
+                if let Ok(m_img) = plat::screenshot_window(m.window_id) {
+                    let lines = plat::ocr_image(&m_img, Some((m.bounds.width, m.bounds.height)));
+                    for line in lines.into_iter().take(16) {
+                        let t = line.text.replace('\n', " ").trim().to_string();
+                        if !t.is_empty() {
+                            ocr_preview.push(format!(
+                                "\"{t}\" @({},{})",
+                                line.center.x, line.center.y
+                            ));
+                        }
+                    }
+                }
+            }
+            json!({
+                "window_id": m.window_id,
+                "title": m.title,
+                "layer": m.layer,
+                "bounds": m.bounds,
+                "snapshot_id": m_snap_id,
+                "tree_revision": m_rev,
+                "element_count": m_els.len(),
+                "controls": m_controls,
+                "ocr_preview": ocr_preview,
+            })
+        });
+
+        let mut prioritized: Vec<String> = Vec::new();
+        let mut used_ids = std::collections::HashSet::new();
+        if let Some(prev) = prev_elements {
+            let prev_sigs: std::collections::HashSet<(&str, &str, &str)> = prev
+                .iter()
+                .map(|e| (e.role.as_str(), e.label.as_str(), e.value.as_str()))
+                .collect();
+            for el in post_els {
+                if prioritized.len() >= 16 {
+                    break;
+                }
+                if !prev_sigs.contains(&(el.role.as_str(), el.label.as_str(), el.value.as_str())) {
+                    used_ids.insert(el.id);
+                    prioritized.push(format_compact(el));
+                }
+            }
+        }
+        for el in post_els {
+            if prioritized.len() >= 16 {
+                break;
+            }
+            if used_ids.insert(el.id) {
+                prioritized.push(format_compact(el));
+            }
+        }
+
+        let mut payload = json!({
+            "snapshot_id": snapshot_id,
+            "tree_revision": tree_revision,
+            "window_id": win.window_id,
+            "window_title": win.title,
+            "element_count": post_els.len(),
+            "blocking_popups": modals,
+            "controls": prioritized,
+        });
+        if let Some(am) = active_modal {
+            payload["active_modal"] = am;
+        }
+        payload
     }
 
     pub fn app(
@@ -1382,8 +1582,359 @@ impl DesktopController {
         use_ocr: bool,
         activate_first: bool,
     ) -> Result<TextMatch, String> {
+        self.click_text_with_confirm(
+            app_name,
+            query,
+            button,
+            clicks,
+            occurrence,
+            match_mode,
+            fuzzy,
+            use_ocr,
+            activate_first,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn click_text_with_confirm(
+        self: &Arc<Self>,
+        app_name: &str,
+        query: &str,
+        button: &str,
+        clicks: u32,
+        occurrence: usize,
+        match_mode: &str,
+        fuzzy: bool,
+        use_ocr: bool,
+        activate_first: bool,
+        confirm: bool,
+    ) -> Result<TextMatch, String> {
+        safety::check_high_risk_action(Some(query), &[], confirm)?;
         let mut target = self.app(app_name, false, true)?;
         target.click_text_ex(query, button, clicks, occurrence, match_mode, fuzzy, use_ocr, activate_first)
+    }
+
+    /// Atomic form-filling action: locates an editable field matching `query` (or the nearest
+    /// editable control beside a static label matching `query`) with reactive `wait_appear_ms`
+    /// polling, writes `value` via semantic AX/UIA (with silent background fallback), optionally
+    /// presses Return, and returns a live `ui_delta`.
+    pub fn set_field(
+        self: &Arc<Self>,
+        app_name: &str,
+        query: &str,
+        value: &str,
+        submit: bool,
+        wait_appear_ms: u64,
+    ) -> Result<Value, String> {
+        self.check_failsafe()?;
+        if safety::has_tab_escape_press_trap(value) {
+            return Err(refusal_err(
+                RefusalCode::PolicyDenied,
+                "Refused set_field value containing a Tab + Enter focus-escape sequence",
+                "Pass plain text into set_field and use submit=true or a separate click action",
+            ));
+        }
+        let mut target = self.app(app_name, false, true)?;
+        if safety::is_terminal_app(&target.owner) || safety::is_terminal_app(app_name) {
+            safety::check_terminal_command_safety(value)?;
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(wait_appear_ms.min(8000));
+        let alts: Vec<String> = query
+            .split('|')
+            .map(normalize_text)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let is_editable = |role: &str| -> bool {
+            matches!(
+                role,
+                "TextField" | "SearchField" | "TextArea" | "ComboBox" | "Document"
+            )
+        };
+
+        let mut chosen: Option<UiElement> = None;
+        let mut snapshot_els: Vec<UiElement> = Vec::new();
+        loop {
+            self.check_failsafe()?;
+            let els = target.elements(120, true);
+            // 1. Direct match on an editable control's label/value
+            let mut best: Option<(f64, UiElement)> = None;
+            for el in &els {
+                if !is_editable(&el.role) {
+                    continue;
+                }
+                let nl = normalize_text(&el.label);
+                let nv = normalize_text(&el.value);
+                for alt in &alts {
+                    let score = if nl == *alt {
+                        1.0
+                    } else if !nl.is_empty() && nl.contains(alt) {
+                        0.92
+                    } else if !nv.is_empty() && nv.contains(alt) {
+                        0.82
+                    } else {
+                        let sim = fuzzy_similarity(alt, &nl);
+                        if sim >= 0.72 { sim } else { 0.0 }
+                    };
+                    if score > best.as_ref().map(|b| b.0).unwrap_or(0.0) {
+                        best = Some((score, el.clone()));
+                    }
+                }
+            }
+            // 2. Fallback: find a static Text label matching query, then pick nearest editable field right/below it
+            if best.is_none() {
+                if let Some(lbl_el) = els.iter().find(|e| {
+                    let nl = normalize_text(&e.label);
+                    !nl.is_empty() && alts.iter().any(|a| nl == *a || nl.contains(a))
+                }) {
+                    let mut best_dist = f64::INFINITY;
+                    for ed in els.iter().filter(|e| is_editable(&e.role)) {
+                        let dx = (ed.center.x - lbl_el.center.x) as f64;
+                        let dy = (ed.center.y - lbl_el.center.y) as f64;
+                        let right_same_row = dx >= -10.0 && dy.abs() <= 45.0;
+                        let directly_below = dy > 0.0 && dy <= 90.0 && dx.abs() <= 140.0;
+                        if right_same_row || directly_below {
+                            let d = dx.hypot(dy);
+                            if d < best_dist {
+                                best_dist = d;
+                                best = Some((0.80, ed.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some((_, el)) = best {
+                chosen = Some(el);
+                snapshot_els = els;
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(45));
+        }
+
+        let el = chosen.ok_or_else(|| {
+            refusal_err(
+                RefusalCode::TargetNotFound,
+                format!("No editable field matching \"{query}\" found in {}", target.owner),
+                "Inspect the window with desktop_inspect_ui to verify the field label or token",
+            )
+        })?;
+
+        let delivered_via = match self.act_element_with_opts(
+            "set_value",
+            Some(&target.owner),
+            if el.token.is_empty() { None } else { Some(el.token.as_str()) },
+            None,
+            if el.token.is_empty() { Some(el.id) } else { None },
+            None,
+            None,
+            None,
+            Some(value),
+            true,
+            false,
+            false,
+        ) {
+            Ok(res) if res.value_verified => res.delivered_via,
+            _ => {
+                // Silent background fallback: click field center, then Unicode background paste_text
+                target.click(el.center.x as f64, el.center.y as f64, "left", 1, 50)?;
+                target.paste_text(value)?;
+                "background_click_paste".to_string()
+            }
+        };
+
+        if submit {
+            target.press("return", 1, 40)?;
+        }
+
+        let live_win = target.refresh().unwrap_or_else(|_| target.info());
+        let ui_delta = self.capture_ui_delta(&live_win, Some(&snapshot_els));
+        Ok(json!({
+            "ok": true,
+            "app": target.owner,
+            "field_label": el.label,
+            "field_role": el.role,
+            "delivered_via": delivered_via,
+            "submitted": submit,
+            "ui_delta": ui_delta,
+        }))
+    }
+
+    /// Guide Mode: render click-through visual teaching annotations on the Z-ordered HUD without
+    /// posting any mouse or keyboard input. Refuses to draw over password/credential fields.
+    pub fn annotate_target(
+        self: &Arc<Self>,
+        app_name: &str,
+        raw_items: &[Value],
+        replace: bool,
+    ) -> Result<Value, String> {
+        let mut target = self.app(app_name, false, true)?;
+        let win = target.refresh()?;
+        let store = crate::snapshot::global_store();
+        let mut built: Vec<HudAnnotationItem> = Vec::new();
+
+        for item in raw_items.iter().take(24) {
+            let shape = item
+                .get("shape")
+                .and_then(Value::as_str)
+                .unwrap_or("highlight")
+                .to_string();
+            let label = item
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let color = item
+                .get("color")
+                .and_then(Value::as_str)
+                .unwrap_or("amber")
+                .to_string();
+            let ttl_sec = item
+                .get("ttl_sec")
+                .and_then(Value::as_f64)
+                .unwrap_or(18.0)
+                .clamp(1.0, 120.0);
+            let radius = item.get("radius").and_then(Value::as_f64).unwrap_or(26.0);
+
+            // Guard: never annotate password fields
+            if let Some(q) = item.get("query").and_then(Value::as_str) {
+                let ql = q.to_lowercase();
+                if ql.contains("password") || ql.contains("密码") || ql.contains("passcode") {
+                    return Err(refusal_err(
+                        RefusalCode::PolicyDenied,
+                        "Guide annotations cannot target password/secure fields",
+                        "Guide the user with a general instruction instead",
+                    ));
+                }
+            }
+
+            let mut resolved_box: Option<Bounds> = None;
+            if let Some(tok) = item
+                .get("element_token")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                let live_stamp = plat::process_start_stamp(win.pid);
+                let (_, el) = store.resolve_element_token_with_stamp(tok, Some(&win), live_stamp, None)?;
+                resolved_box = Some(el.screen_bounds);
+            } else if let Some(q) = item
+                .get("query")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                let hits = target.find_text(q, "contains", true, true)?;
+                if let Some(h) = hits.first() {
+                    resolved_box = Some(Bounds {
+                        x: win.bounds.x + h.bounds.x,
+                        y: win.bounds.y + h.bounds.y,
+                        width: h.bounds.width.max(20),
+                        height: h.bounds.height.max(18),
+                    });
+                }
+            }
+
+            let ann = if let Some(sb) = resolved_box {
+                let cx = (sb.x as f64) + (sb.width as f64) * 0.5;
+                let cy = (sb.y as f64) + (sb.height as f64) * 0.5;
+                if shape.eq_ignore_ascii_case("circle") || shape.eq_ignore_ascii_case("point") {
+                    HudAnnotationItem {
+                        shape,
+                        x: cx,
+                        y: cy,
+                        width: sb.width as f64,
+                        height: sb.height as f64,
+                        radius: radius.max((sb.width.max(sb.height) as f64) * 0.55).min(96.0),
+                        to_x: cx,
+                        to_y: cy,
+                        label,
+                        color,
+                        ttl_sec,
+                    }
+                } else if shape.eq_ignore_ascii_case("arrow") {
+                    HudAnnotationItem {
+                        shape,
+                        x: cx - 54.0,
+                        y: (cy - 44.0).max(win.bounds.y as f64 + 8.0),
+                        width: 0.0,
+                        height: 0.0,
+                        radius,
+                        to_x: cx,
+                        to_y: cy,
+                        label,
+                        color,
+                        ttl_sec,
+                    }
+                } else {
+                    HudAnnotationItem {
+                        shape,
+                        x: sb.x as f64,
+                        y: sb.y as f64,
+                        width: sb.width as f64,
+                        height: sb.height as f64,
+                        radius,
+                        to_x: cx,
+                        to_y: cy,
+                        label,
+                        color,
+                        ttl_sec,
+                    }
+                }
+            } else {
+                let lx = item.get("x").and_then(Value::as_f64).unwrap_or((win.bounds.width as f64) * 0.5);
+                let ly = item.get("y").and_then(Value::as_f64).unwrap_or((win.bounds.height as f64) * 0.5);
+                let (gx, gy) = target.local_to_screen(lx, ly);
+                let (to_gx, to_gy) = match (
+                    item.get("to_x").and_then(Value::as_f64),
+                    item.get("to_y").and_then(Value::as_f64),
+                ) {
+                    (Some(tx), Some(ty)) => target.local_to_screen(tx, ty),
+                    _ => (gx, gy),
+                };
+                HudAnnotationItem {
+                    shape,
+                    x: gx,
+                    y: gy,
+                    width: item.get("width").and_then(Value::as_f64).unwrap_or(120.0),
+                    height: item.get("height").and_then(Value::as_f64).unwrap_or(36.0),
+                    radius,
+                    to_x: to_gx,
+                    to_y: to_gy,
+                    label,
+                    color,
+                    ttl_sec,
+                }
+            };
+            built.push(ann);
+        }
+
+        if built.is_empty() {
+            return Err("desktop_annotate requires at least one annotation item".into());
+        }
+        self.hud.set_enabled(true);
+        self.hud.annotate(
+            Some(&win.owner),
+            Some(win.bounds),
+            Some(win.window_id),
+            Some(win.pid),
+            &built,
+            replace,
+        );
+        Ok(json!({
+            "ok": true,
+            "mode": "guide",
+            "app": win.owner,
+            "window_id": win.window_id,
+            "annotated_count": built.len(),
+            "hint": "User can press Esc once to clear screen annotations"
+        }))
+    }
+
+    pub fn clear_annotations(&self, app_name: Option<&str>) {
+        self.hud.clear_annotations(app_name, None);
     }
 
     pub fn list_menus(self: &Arc<Self>, app_name: &str) -> Result<Vec<MenuItemInfo>, String> {
@@ -1431,7 +1982,7 @@ impl DesktopController {
         target.wait_text(query, timeout_sec, poll_sec, match_mode, fuzzy, use_ocr)
     }
 
-    /// Validate an optional `capture_id` against the live target window (or screen size).
+    /// Validate an optional `capture_id` against the live target window (or screen size) and process stamp.
     pub fn validate_optional_capture(
         &self,
         capture_id: Option<&str>,
@@ -1441,13 +1992,14 @@ impl DesktopController {
             return Ok(());
         };
         let screen = self.screen_size();
+        let live_stamp = expected_window.and_then(|w| plat::process_start_stamp(w.pid));
         crate::snapshot::global_store()
-            .validate_capture(cid, expected_window, screen)
+            .validate_capture_with_stamp(cid, expected_window, live_stamp, screen)
             .map(|_| ())
     }
 
     /// Perform a stateful, drift-guarded semantic or coordinate action (`desktop_act`)
-    /// with optional post-action readback verification.
+    /// with optional post-action readback verification and compact `ui_delta` observation.
     #[allow(clippy::too_many_arguments)]
     pub fn act_element(
         self: &Arc<Self>,
@@ -1462,13 +2014,56 @@ impl DesktopController {
         value: Option<&str>,
         verify: bool,
     ) -> Result<ActResult, String> {
+        self.act_element_with_opts(
+            action,
+            app_name,
+            element_token,
+            snapshot_id,
+            element_id,
+            capture_id,
+            x,
+            y,
+            value,
+            verify,
+            false,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn act_element_with_opts(
+        self: &Arc<Self>,
+        action: &str,
+        app_name: Option<&str>,
+        element_token: Option<&str>,
+        snapshot_id: Option<&str>,
+        element_id: Option<usize>,
+        capture_id: Option<&str>,
+        x: Option<f64>,
+        y: Option<f64>,
+        value: Option<&str>,
+        verify: bool,
+        confirm: bool,
+        observe_after: bool,
+    ) -> Result<ActResult, String> {
         self.check_failsafe()?;
+        if action.eq_ignore_ascii_case("set_value") {
+            if let Some(txt) = value {
+                if safety::has_tab_escape_press_trap(txt) {
+                    return Err(refusal_err(
+                        RefusalCode::PolicyDenied,
+                        "Refused set_value containing Tab + Enter focus-escape sequence",
+                        "Provide plain text without Tab followed by Return",
+                    ));
+                }
+            }
+        }
         let store = crate::snapshot::global_store();
         let token_opt = element_token.map(str::trim).filter(|s| !s.is_empty());
         let snap_opt = snapshot_id.map(str::trim).filter(|s| !s.is_empty());
         let cap_opt = capture_id.map(str::trim).filter(|s| !s.is_empty());
 
-        let (target, gx, gy, used_token, used_snap, before_rev) =
+        let (target, gx, gy, used_token, used_snap, before_rev, before_els, target_label) =
             if let Some(tok) = token_opt {
                 let (orig_snap, _) = store.resolve_element_token(tok, None, None)?;
                 let mut t = if let Some(name) = app_name.filter(|s| !s.trim().is_empty()) {
@@ -1479,6 +2074,7 @@ impl DesktopController {
                 };
                 t.last_refresh_at = None;
                 let live_win = t.refresh()?;
+                let live_stamp = plat::process_start_stamp(live_win.pid);
                 let fresh_els = plat::scan_window_elements(
                     live_win.pid,
                     live_win.window_id,
@@ -1486,9 +2082,14 @@ impl DesktopController {
                     160,
                     true,
                 );
-                let (validated_snap, el) =
-                    store.resolve_element_token(tok, Some(&live_win), Some(&fresh_els))?;
+                let (validated_snap, el) = store.resolve_element_token_with_stamp(
+                    tok,
+                    Some(&live_win),
+                    live_stamp,
+                    Some(&fresh_els),
+                )?;
                 let rev = validated_snap.tree_revision;
+                let lbl = el.label.clone();
                 (
                     t,
                     el.screen_center.x as f64,
@@ -1496,6 +2097,8 @@ impl DesktopController {
                     Some(tok.to_string()),
                     Some(validated_snap.snapshot_id),
                     Some(rev),
+                    Some(fresh_els),
+                    Some(lbl),
                 )
             } else if let Some(eid) = element_id.filter(|&id| id > 0) {
                 let name = app_name
@@ -1504,22 +2107,24 @@ impl DesktopController {
                 let mut t = self.app(name, false, true)?;
                 t.last_refresh_at = None;
                 let live_win = t.refresh()?;
+                let live_stamp = plat::process_start_stamp(live_win.pid);
                 if let Some(sid) = snap_opt {
-                    let snap = store.validate_and_resolve_snapshot(sid, &live_win)?;
+                    let snap = store.validate_and_resolve_snapshot_with_stamp(sid, &live_win, live_stamp)?;
                     let el = snap
                         .elements
                         .iter()
                         .find(|e| e.id == eid)
                         .cloned()
                         .ok_or_else(|| {
-                            crate::refusal::refusal_err(
-                                crate::refusal::RefusalCode::TargetNotFound,
+                            refusal_err(
+                                RefusalCode::TargetNotFound,
                                 format!("Element id [{eid}] not found in snapshot \"{sid}\""),
                                 "Re-run desktop_inspect_ui to list valid element IDs/tokens",
                             )
                         })?;
                     let gx = (live_win.bounds.x + el.center.x) as f64;
                     let gy = (live_win.bounds.y + el.center.y) as f64;
+                    let lbl = el.label.clone();
                     (
                         t,
                         gx,
@@ -1527,16 +2132,19 @@ impl DesktopController {
                         if el.token.is_empty() { None } else { Some(el.token) },
                         Some(snap.snapshot_id),
                         Some(snap.tree_revision),
+                        Some(snap.elements),
+                        Some(lbl),
                     )
                 } else {
                     let els = t.elements(160, true);
                     let rev = crate::snapshot::compute_tree_revision(&els);
                     let el = els
-                        .into_iter()
+                        .iter()
                         .find(|e| e.id == eid)
+                        .cloned()
                         .ok_or_else(|| {
-                            crate::refusal::refusal_err(
-                                crate::refusal::RefusalCode::TargetNotFound,
+                            refusal_err(
+                                RefusalCode::TargetNotFound,
                                 format!("Element id [{eid}] not found in {}", t.owner),
                                 "Call desktop_inspect_ui first to inspect element IDs",
                             )
@@ -1546,6 +2154,7 @@ impl DesktopController {
                         .as_deref()
                         .and_then(crate::snapshot::parse_element_token)
                         .map(|(s, _)| s);
+                    let lbl = el.label.clone();
                     (
                         t,
                         el.screen_center.x as f64,
@@ -1553,6 +2162,8 @@ impl DesktopController {
                         tok,
                         sid,
                         Some(rev),
+                        Some(els),
+                        Some(lbl),
                     )
                 }
             } else if let (Some(px), Some(py)) = (x, y) {
@@ -1560,8 +2171,8 @@ impl DesktopController {
                     self.app(name, false, true)?
                 } else if let Some(cid) = cap_opt {
                     let rec = store.get_capture(cid).ok_or_else(|| {
-                        crate::refusal::refusal_err(
-                            crate::refusal::RefusalCode::CaptureStale,
+                        refusal_err(
+                            RefusalCode::CaptureStale,
                             format!("Unknown or expired capture_id \"{cid}\""),
                             "Take a fresh desktop_screenshot before acting",
                         )
@@ -1572,8 +2183,8 @@ impl DesktopController {
                             .or_else(|_| self.app(&owner, false, true))?,
                         crate::snapshot::CaptureScope::Desktop { .. } => {
                             let win = self.window_at_point(px, py).ok_or_else(|| {
-                                crate::refusal::refusal_err(
-                                    crate::refusal::RefusalCode::TargetNotFound,
+                                refusal_err(
+                                    RefusalCode::TargetNotFound,
                                     format!("No window found at desktop ({px:.0},{py:.0})"),
                                     "Pass 'app' explicitly for background window targeting",
                                 )
@@ -1583,8 +2194,8 @@ impl DesktopController {
                     }
                 } else {
                     let win = self.window_at_point(px, py).ok_or_else(|| {
-                        crate::refusal::refusal_err(
-                            crate::refusal::RefusalCode::TargetNotFound,
+                        refusal_err(
+                            RefusalCode::TargetNotFound,
                             format!("No window found at ({px:.0},{py:.0})"),
                             "Pass 'app' or 'element_token'",
                         )
@@ -1604,7 +2215,7 @@ impl DesktopController {
                 } else {
                     (px, py)
                 };
-                let pre_rev = if verify && !plat::is_zero_ax_window(live_win.window_id) {
+                let (pre_rev, pre_els) = if (verify || observe_after) && !plat::is_zero_ax_window(live_win.window_id) {
                     let els = plat::scan_window_elements(
                         live_win.pid,
                         live_win.window_id,
@@ -1612,17 +2223,27 @@ impl DesktopController {
                         120,
                         true,
                     );
-                    Some(crate::snapshot::compute_tree_revision(&els))
+                    let r = crate::snapshot::compute_tree_revision(&els);
+                    (Some(r), Some(els))
                 } else {
-                    None
+                    (None, None)
                 };
-                (t, gx, gy, None, snap_opt.map(str::to_string), pre_rev)
+                (t, gx, gy, None, snap_opt.map(str::to_string), pre_rev, pre_els, None)
             } else {
                 return Err(
                     "desktop_act requires 'element_token', ('app' + 'element_id'), or ('x' + 'y')"
                         .into(),
                 );
             };
+
+        if let Some(ref lbl) = target_label {
+            safety::check_high_risk_action(Some(lbl), &[], confirm)?;
+        }
+        if action.eq_ignore_ascii_case("set_value") && safety::is_terminal_app(&target.owner) {
+            if let Some(txt) = value {
+                safety::check_terminal_command_safety(txt)?;
+            }
+        }
 
         if let Some(cid) = cap_opt {
             self.validate_optional_capture(Some(cid), Some(&target.info()))?;
@@ -1657,22 +2278,48 @@ impl DesktopController {
         target.save_cursor_in_window(gx, gy);
         self.post_action_pause();
 
-        let (verified_change, new_snapshot_id) = if verify {
-            thread::sleep(Duration::from_millis(35));
+        let (verified_change, new_snapshot_id, ui_delta) = if verify || observe_after {
+            // Adaptive settle wait: quick 10ms initial check; only wait an extra 22ms if tree unchanged.
+            thread::sleep(Duration::from_millis(10));
             let mut post_els = plat::scan_window_elements(
                 target.pid,
                 target.window_id,
                 target.bounds,
-                160,
-                true,
+                120,
+                false,
             );
+            let mut post_rev = crate::snapshot::compute_tree_revision(&post_els);
+            let mut tree_changed = before_rev.map(|b| b != post_rev).unwrap_or(false);
+            if verify && !value_verified && !tree_changed {
+                thread::sleep(Duration::from_millis(22));
+                post_els = plat::scan_window_elements(
+                    target.pid,
+                    target.window_id,
+                    target.bounds,
+                    120,
+                    false,
+                );
+                post_rev = crate::snapshot::compute_tree_revision(&post_els);
+                tree_changed = before_rev.map(|b| b != post_rev).unwrap_or(false);
+            }
             let live_info = target.info();
-            let (new_sid, _) = store.record_snapshot(&live_info, &mut post_els);
-            let post_rev = crate::snapshot::compute_tree_revision(&post_els);
-            let tree_changed = before_rev.map(|b| b != post_rev).unwrap_or(false);
-            (value_verified || tree_changed, Some(new_sid))
+            let stamp = plat::process_start_stamp(live_info.pid);
+            let (new_sid, new_rev_hex) =
+                store.record_snapshot_with_stamp(&live_info, stamp, &mut post_els);
+            let delta = if observe_after {
+                Some(self.build_ui_delta_json(
+                    &live_info,
+                    &new_sid,
+                    &new_rev_hex,
+                    &post_els,
+                    before_els.as_deref(),
+                ))
+            } else {
+                None
+            };
+            (value_verified || tree_changed, Some(new_sid), delta)
         } else {
-            (value_verified, None)
+            (value_verified, None, None)
         };
 
         Ok(ActResult {
@@ -1688,6 +2335,7 @@ impl DesktopController {
             value_verified,
             verified_change,
             new_snapshot_id,
+            ui_delta,
         })
     }
 
@@ -2128,13 +2776,21 @@ impl DesktopController {
                 Ok(())
             })();
 
-            // Always release mouse button cleanly even if a circuit breaker fired mid-drag.
+            // Safe `let_go()` release: if interrupted mid-drag (failsafe / Esc×2 / error),
+            // move back to the press origin `(sx, sy)` BEFORE releasing MouseUp so the control
+            // currently under `last_pt` never receives an unintended click or drop.
+            let release_pt = if drag_res.is_err() {
+                let _ = plat::post_move(pid, wid, clamp_bounds, sx, sy, true, button, modifiers, use_phys);
+                (sx, sy)
+            } else {
+                last_pt
+            };
             let _ = plat::post_mouse_down_up(
                 pid,
                 wid,
                 clamp_bounds,
-                last_pt.0,
-                last_pt.1,
+                release_pt.0,
+                release_pt.1,
                 button,
                 false,
                 modifiers,
@@ -2364,12 +3020,18 @@ impl DesktopController {
                 })();
 
                 thread::sleep(Duration::from_millis(8));
+                let rel_pt = if stroke_res.is_err() {
+                    let _ = plat::post_move(pid, wid, clamp_bounds, p0.0, p0.1, true, button, modifiers, use_phys);
+                    p0
+                } else {
+                    last_pt
+                };
                 let _ = plat::post_mouse_down_up(
                     pid,
                     wid,
                     clamp_bounds,
-                    last_pt.0,
-                    last_pt.1,
+                    rel_pt.0,
+                    rel_pt.1,
                     button,
                     false,
                     modifiers,
@@ -2472,7 +3134,12 @@ impl DesktopController {
     }
 
     pub fn hotkey(&self, keys: &[String]) -> Result<(), String> {
+        self.hotkey_with_confirm(keys, false)
+    }
+
+    pub fn hotkey_with_confirm(&self, keys: &[String], confirm: bool) -> Result<(), String> {
         self.check_failsafe()?;
+        safety::check_high_risk_action(None, keys, confirm)?;
         let (use_phys, _, _, _) = self.settings();
         let (pid, wid) = self.bound_key_target()?;
         plat::post_hotkey(pid, wid, keys, use_phys)?;
@@ -2601,6 +3268,7 @@ pub struct AppTarget {
     pub z_index: i32,
     pub occluded: bool,
     pub foreground: bool,
+    pub pid_start_stamp: Option<(u64, u64)>,
     pub last_shot_size: Option<(u32, u32)>,
     pub last_elements: Vec<UiElement>,
     pub last_obs_image: Option<RgbaImage>,
@@ -2609,6 +3277,7 @@ pub struct AppTarget {
 
 impl AppTarget {
     pub fn from_window(desktop: Arc<DesktopController>, query_name: String, info: WindowInfo) -> Self {
+        let stamp = plat::process_start_stamp(info.pid);
         Self {
             desktop,
             query_name,
@@ -2620,6 +3289,7 @@ impl AppTarget {
             z_index: info.z_index,
             occluded: info.occluded,
             foreground: false,
+            pid_start_stamp: stamp,
             last_shot_size: None,
             last_elements: Vec::new(),
             last_obs_image: None,
@@ -2695,6 +3365,21 @@ impl AppTarget {
             .or_else(|| self.desktop.resolve_app_window(&self.query_name))
             .or_else(|| self.desktop.resolve_app_window(&self.owner));
         let info = found.ok_or_else(|| format!("Window no longer found for {}", self.owner))?;
+        if let Some(orig_stamp) = self.pid_start_stamp {
+            if info.pid == self.pid {
+                if let Some(cur_stamp) = plat::process_start_stamp(info.pid) {
+                    if cur_stamp != orig_stamp {
+                        return Err(refusal_err(
+                            RefusalCode::ProcessRecycled,
+                            format!("Process pid={} ({}) exited or its PID was recycled", info.pid, self.owner),
+                            "Re-open or re-resolve the application window before continuing",
+                        ));
+                    }
+                }
+            } else {
+                self.pid_start_stamp = plat::process_start_stamp(info.pid);
+            }
+        }
         self.window_id = info.window_id;
         self.pid = info.pid;
         self.owner = info.owner.clone();
@@ -2751,7 +3436,8 @@ impl AppTarget {
             include_static_text,
         );
         let win = self.info();
-        let _ = crate::snapshot::global_store().record_snapshot(&win, &mut elems);
+        let stamp = self.pid_start_stamp.or_else(|| plat::process_start_stamp(win.pid));
+        let _ = crate::snapshot::global_store().record_snapshot_with_stamp(&win, stamp, &mut elems);
         self.last_elements = elems.clone();
         elems
     }
@@ -2771,8 +3457,9 @@ impl AppTarget {
             max_elements,
             include_static_text,
         );
+        let stamp = self.pid_start_stamp.or_else(|| plat::process_start_stamp(win.pid));
         let (snapshot_id, tree_revision) =
-            crate::snapshot::global_store().record_snapshot(&win, &mut elems);
+            crate::snapshot::global_store().record_snapshot_with_stamp(&win, stamp, &mut elems);
         self.last_elements = elems.clone();
         let mut summary = String::new();
         let front_modals = self.desktop.same_pid_front_modals(&win);
@@ -3238,6 +3925,188 @@ impl AppTarget {
                 return Ok((false, prev));
             }
         }
+    }
+
+    /// Fast adaptive settle wait (typically 75-120ms) replacing blind `sleep(0.4..0.9)` calls.
+    /// Waits one initial reaction tick and returns as soon as the window's frame luma stays quiet
+    /// for `quiet_ms`, bounded by `max_ms`.
+    pub fn wait_settled(
+        &mut self,
+        max_ms: u64,
+        quiet_ms: u64,
+        poll_ms: u64,
+    ) -> Result<(bool, u64), String> {
+        self.desktop.check_failsafe()?;
+        let start = Instant::now();
+        let max_dur = Duration::from_millis(max_ms.clamp(60, 10_000));
+        let poll = Duration::from_millis(poll_ms.clamp(25, 300));
+        let quiet = Duration::from_millis(quiet_ms.clamp(poll_ms.clamp(25, 300), max_ms.clamp(60, 10_000)));
+
+        thread::sleep(poll);
+        let mut prev = self.screenshot()?;
+        let mut stable_since = Instant::now();
+        loop {
+            self.desktop.check_failsafe()?;
+            if start.elapsed() >= max_dur {
+                return Ok((false, start.elapsed().as_millis() as u64));
+            }
+            thread::sleep(poll);
+            let cur = self.screenshot()?;
+            let diff = compute_frame_diff(&prev, &cur);
+            if diff <= 0.25 {
+                if stable_since.elapsed() >= quiet {
+                    return Ok((true, start.elapsed().as_millis() as u64));
+                }
+            } else {
+                stable_since = Instant::now();
+            }
+            prev = cur;
+        }
+    }
+
+    /// Run fast local offline OCR on the full window or a logical window-local `crop` ROI,
+    /// returning OCR lines with coordinates already offset back to window-local coordinates.
+    pub fn ocr_region(&mut self, crop: Option<Bounds>) -> Result<Vec<OcrLine>, String> {
+        let _ = self.refresh();
+        let raw = self.screenshot()?;
+        let logical = Some((self.bounds.width, self.bounds.height));
+        if let Some(c) = crop {
+            let (sub, clamped) = crop_logical_roi(&raw, logical, c)
+                .ok_or_else(|| format!("Invalid crop region {:?} for window {}x{}", c, self.bounds.width, self.bounds.height))?;
+            let mut lines = plat::ocr_image(&sub, Some((clamped.width, clamped.height)));
+            for line in &mut lines {
+                line.bounds.x += clamped.x;
+                line.bounds.y += clamped.y;
+                line.center.x += clamped.x;
+                line.center.y += clamped.y;
+            }
+            Ok(lines)
+        } else {
+            Ok(plat::ocr_image(&raw, logical))
+        }
+    }
+
+    /// Hover a custom Qt/Canvas card at `(lx, ly)`, detect the densest newly-emerged control
+    /// (such as a bottom-right `+` add-to-track button) via O(W*H) pixel-diff hotspot search,
+    /// and click it silently in the background.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hover_click_emerging(
+        &mut self,
+        lx: f64,
+        ly: f64,
+        radius: i32,
+        settle_ms: u64,
+        prefer_corner: Option<&str>,
+        button: &str,
+    ) -> Result<Value, String> {
+        self.desktop.check_failsafe()?;
+        let _ = self.refresh();
+        let use_phys = self.effective_use_phys(false);
+        ensure_background_right_click_safe(self.pid, Some(&self.owner), button, use_phys)?;
+        let rad = radius.clamp(24, 400);
+
+        // If our virtual cursor is already hovering near the card, park it briefly outside so
+        // `before` captures the true un-hovered card state.
+        let cur_screen = self.current_cursor_in_window();
+        let cur_lx = cur_screen.0 - (self.bounds.x as f64);
+        let cur_ly = cur_screen.1 - (self.bounds.y as f64);
+        if (cur_lx - lx).abs() <= (rad as f64) && (cur_ly - ly).abs() <= (rad as f64) {
+            let park_x = if lx > 60.0 { 12.0 } else { (self.bounds.width - 12).max(12) as f64 };
+            let park_y = if ly > 60.0 { 42.0 } else { (self.bounds.height - 12).max(42) as f64 };
+            let _ = self.hover(park_x, park_y);
+            thread::sleep(Duration::from_millis(60));
+        }
+
+        let before = self.screenshot()?;
+        self.hover(lx, ly)?;
+        thread::sleep(Duration::from_millis(settle_ms.clamp(40, 1000)));
+        let after = self.screenshot()?;
+
+        let roi = Bounds {
+            x: (lx.round() as i32) - rad,
+            y: (ly.round() as i32) - rad,
+            width: rad * 2,
+            height: rad * 2,
+        };
+        let Some((pt, patch, score)) = detect_emerging_hotspot(
+            &before,
+            &after,
+            Some((self.bounds.width, self.bounds.height)),
+            Some(roi),
+            prefer_corner,
+        ) else {
+            return Err(format!(
+                "No emerging hover control detected within radius={rad}px around ({lx:.0},{ly:.0})"
+            ));
+        };
+
+        self.click(pt.x as f64, pt.y as f64, button, 1, 70)?;
+        Ok(json!({
+            "ok": true,
+            "hovered": [lx, ly],
+            "clicked": [pt.x, pt.y],
+            "patch": patch,
+            "score": score,
+        }))
+    }
+
+    /// Scroll locally in a closed loop until `query` appears via AX or local OCR (stopping early
+    /// if the scroll container hits its end across 2 unchanged frames), optionally clicking it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scroll_until_text(
+        &mut self,
+        query: &str,
+        clicks_per_step: i32,
+        max_steps: u32,
+        lx: Option<f64>,
+        ly: Option<f64>,
+        settle_ms: u64,
+        click_when_found: bool,
+    ) -> Result<TextMatch, String> {
+        let steps = max_steps.clamp(1, 25);
+        let step_clicks = if clicks_per_step == 0 { -5 } else { clicks_per_step };
+        let settle = Duration::from_millis(settle_ms.clamp(40, 800));
+        let mut stale_scrolls = 0u32;
+
+        for attempt in 0..=steps {
+            self.desktop.check_failsafe()?;
+            if let Ok(hits) = self.find_text(query, "contains", true, true) {
+                if !hits.is_empty() {
+                    let chosen = if let Some(px) = lx {
+                        hits.iter()
+                            .min_by_key(|h| ((h.center.x as f64) - px).abs().round() as i32)
+                            .filter(|h| ((h.center.x as f64) - px).abs() <= 320.0)
+                            .cloned()
+                            .unwrap_or_else(|| hits[0].clone())
+                    } else {
+                        hits[0].clone()
+                    };
+                    if click_when_found {
+                        self.click(chosen.center.x as f64, chosen.center.y as f64, "left", 1, 70)?;
+                    }
+                    return Ok(chosen);
+                }
+            }
+            if attempt == steps {
+                break;
+            }
+            let before = self.screenshot().ok();
+            self.scroll(step_clicks, 0, lx, ly)?;
+            thread::sleep(settle);
+            if let (Some(b), Ok(a)) = (before, self.screenshot()) {
+                if compute_frame_diff(&b, &a) < 0.03 {
+                    stale_scrolls += 1;
+                    if stale_scrolls >= 2 {
+                        break;
+                    }
+                } else {
+                    stale_scrolls = 0;
+                }
+            }
+        }
+        Err(format!(
+            "scroll_until_text could not find '{query}' after scrolling up to {steps} step(s)"
+        ))
     }
 
     pub fn find_icon(
@@ -3724,6 +4593,9 @@ impl AppTarget {
     pub fn write(&mut self, text: &str, interval_ms: u64) -> Result<(), String> {
         self.desktop.check_failsafe()?;
         let _ = self.refresh();
+        if safety::is_terminal_app(&self.owner) {
+            safety::check_terminal_command_safety(text)?;
+        }
         let use_phys = self.effective_use_phys(false);
         let _fg_guard = self.enter_fg_guard(false, false)?;
         if self.desktop.hud.is_enabled() {
@@ -3751,6 +4623,9 @@ impl AppTarget {
     pub fn paste_text(&mut self, text: &str) -> Result<(), String> {
         self.desktop.check_failsafe()?;
         let _ = self.refresh();
+        if safety::is_terminal_app(&self.owner) {
+            safety::check_terminal_command_safety(text)?;
+        }
         let use_phys = self.effective_use_phys(false);
         let _fg_guard = self.enter_fg_guard(false, false)?;
         if self.desktop.hud.is_enabled() {
@@ -3788,7 +4663,12 @@ impl AppTarget {
     }
 
     pub fn hotkey(&mut self, keys: &[String]) -> Result<(), String> {
+        self.hotkey_with_confirm(keys, false)
+    }
+
+    pub fn hotkey_with_confirm(&mut self, keys: &[String], confirm: bool) -> Result<(), String> {
         self.desktop.check_failsafe()?;
+        safety::check_high_risk_action(None, keys, confirm)?;
         let _ = self.refresh();
         let use_phys = self.effective_use_phys(false);
         let _fg_guard = self.enter_fg_guard(false, false)?;
@@ -3925,9 +4805,122 @@ fn resolve_file_dialog_targets(
     Ok((String::new(), Vec::new()))
 }
 
+/// Pure filter identifying same-PID modal/floating windows stacked above `target`
+/// (including macOS `layer=3..23` floating/modal dialogs that carry `z_index=-1`, as well
+/// as same-layer child dialogs stacked in front with `0 <= w.z_index < target.z_index`).
+pub fn filter_same_pid_front_modals(
+    target: &WindowInfo,
+    all_windows: &[WindowInfo],
+) -> Vec<WindowInfo> {
+    if target.pid == 0 {
+        return Vec::new();
+    }
+    let mut modals: Vec<WindowInfo> = all_windows
+        .iter()
+        .filter(|w| {
+            w.pid == target.pid
+                && w.window_id != target.window_id
+                && w.bounds.width >= 80
+                && w.bounds.height >= 40
+                && ((w.layer > target.layer && w.layer < 24)
+                    || (w.layer == target.layer
+                        && target.z_index >= 0
+                        && w.z_index >= 0
+                        && w.z_index < target.z_index))
+        })
+        .cloned()
+        .collect();
+    modals.sort_by(|a, b| {
+        b.layer.cmp(&a.layer).then_with(|| {
+            let za = if a.z_index < 0 { i32::MAX } else { a.z_index };
+            let zb = if b.z_index < 0 { i32::MAX } else { b.z_index };
+            za.cmp(&zb)
+        })
+    });
+    modals
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_pid_front_modals_detects_higher_layer_mac_dialogs_and_same_layer_front_z() {
+        let main_win = WindowInfo {
+            window_id: 138976,
+            owner: "剪映专业版".into(),
+            pid: 16704,
+            title: "剪映专业版".into(),
+            layer: 0,
+            bounds: Bounds { x: 367, y: 157, width: 1258, height: 840 },
+            z_index: 2,
+            occluded: true,
+        };
+        let export_modal = WindowInfo {
+            window_id: 139565,
+            owner: "剪映专业版".into(),
+            pid: 16704,
+            title: "导出-12月16日".into(),
+            layer: 8,
+            bounds: Bounds { x: 676, y: 217, width: 640, height: 720 },
+            z_index: -1,
+            occluded: false,
+        };
+        let same_layer_front = WindowInfo {
+            window_id: 139570,
+            owner: "剪映专业版".into(),
+            pid: 16704,
+            title: "设置".into(),
+            layer: 0,
+            bounds: Bounds { x: 500, y: 250, width: 500, height: 400 },
+            z_index: 0,
+            occluded: false,
+        };
+        let tiny_tooltip = WindowInfo {
+            window_id: 139566,
+            owner: "剪映专业版".into(),
+            pid: 16704,
+            title: "".into(),
+            layer: 8,
+            bounds: Bounds { x: 20, y: 48, width: 63, height: 20 },
+            z_index: -1,
+            occluded: false,
+        };
+        let menubar_noise = WindowInfo {
+            window_id: 139599,
+            owner: "剪映专业版".into(),
+            pid: 16704,
+            title: "StatusItem".into(),
+            layer: 24,
+            bounds: Bounds { x: 0, y: 0, width: 100, height: 40 },
+            z_index: -1,
+            occluded: false,
+        };
+        let other_app = WindowInfo {
+            window_id: 137027,
+            owner: "Antigravity".into(),
+            pid: 86144,
+            title: "Antigravity".into(),
+            layer: 0,
+            bounds: Bounds { x: 100, y: 80, width: 1200, height: 900 },
+            z_index: 0,
+            occluded: false,
+        };
+
+        let all = vec![
+            main_win.clone(),
+            same_layer_front.clone(),
+            export_modal.clone(),
+            tiny_tooltip,
+            menubar_noise,
+            other_app,
+        ];
+        let detected = filter_same_pid_front_modals(&main_win, &all);
+        assert_eq!(detected.len(), 2);
+        // Higher-layer floating/modal dialog must be prioritized first
+        assert_eq!(detected[0].window_id, 139565);
+        assert_eq!(detected[1].window_id, 139570);
+    }
 
     #[test]
     fn silent_background_lock_disables_physical_and_foreground_takeover_by_default() {

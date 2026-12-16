@@ -126,14 +126,15 @@ jobs:
           ## 简体中文 (__TAG__)
 
           ### 核心更新
-          - **100% 非侵入式静默后台控制（硬锁零前台抢占、零物理鼠键限制）**：
-            - 全面硬锁默认静默后台策略：除非用户显式在环境变量设置 `COMPUTER_USE_ALLOW_PHYSICAL_MOUSE=1`，否则 `open_app` / `app_bg(..., false)` / `set_foreground(true)` / `drag_dnd` / `system_dnd: true` / `click_text(activate_first=true)` / `click_menu(activate=true)` 均严格以静默后台模式执行，**绝不置顶窗口、绝不抢前台焦点、绝不移动物理鼠标、绝不要求用户暂停操作鼠键**，用户在自动化执行期间可随时自由聊天、打字与切换应用。
-          - **macOS Qt / 剪映后台无副作用悬停唤醒（`hover` / `move_to`）**：
-            - 新增 `post_hover_to_pid`、Rhai `hover(x, y)` / `t.hover(x, y)` 与 `desktop_batch` `"hover"` 动作：对 Qt 家族应用（`is_qt_family`，如剪映 `VideoFusion-macOS`、PyQt、WPS 等），在后台 `move_to` / `hover` 终点及后台拖拽起手前自动附加无副作用扩展键事件（`cg_button = 6` / `Qt::ExtraButton4`，不触发左/右/中/前进/后退点击），无需置顶或动物理鼠标即可静默唤醒 `QHoverEvent` 悬停浮现控件（如剪映素材卡片的 `+` 入轨按钮）。
-          - **macOS 后台 `paste_text` 零剪贴板污染直投**：
-            - 当后台 `AXValue` 无法直接写入自绘/Qt/终端输入框时，macOS `post_paste_text` 现与 Windows 保持一致，自动回退至后台 Unicode 事件直投（`post_write_text` + `SLEventPostToPid`），**彻底不再覆盖用户系统剪贴板**。
-          - **延续 `v2.5.1` Qt/剪映后台增强**：
-            - 零 `(0,0)`/`(84,14)` 幻影点击预热、OCR/坐标点击跳过外层大容器 `AXPress` 拦截、零弧度直线磁吸拖拽（`drag` + `hold_end_ms`）及未绑定目标全局快捷键防串窗拦截（`[REFUSAL:target_not_found]`）。
+          - **全链路极速提速引擎与自绘控件原语（`v2.7.0` 新增）**：
+            - **同进程浮动/模态弹窗自动穿透（`ui_delta.active_modal`）**：修复 macOS `layer=3..23` 浮动/模态对话框（如剪映「导出」「订阅服务」弹窗）漏检问题；动作融合返回的 `ui_delta` 自动穿透顶层新弹窗并附带 `window_id`、实时 `snapshot_id`/`el_X_Y` 令牌与 ~35ms 本地 `ocr_preview`，省去多轮 `desktop_windows` + `desktop_inspect_ui` 排查。
+            - **消灭截屏落盘二次读取税（ROI 1:1 裁剪 + 行内 OCR）**：`desktop_screenshot`、`desktop_batch` 与 Rhai `desktop_exec` 新增窗口逻辑 **`crop` 局部 1:1 Retina 裁剪**（体积缩至 ~20KB，支持偏移坐标网格直接显示真实窗口坐标）与 **`include_ocr` / `ocr_changed_only` / `ocr_region`** 同轮行内离线 OCR（0 图像 Token、~30ms 直出局部文字与坐标），并支持 `save_to` 直写。
+            - **Qt / Canvas 自绘界面零试错原语**：新增基于 O(W×H) 积分图高密度补丁检测的 **`hover_click_emerging`**（自动忽略卡片细边框、精准点击悬停浮现的右下角 `+` 按钮）、本地闭环滚屏找字 **`scroll_until_text`**（连续两帧触底早停）与基于 Luma FrameGate 的自适应稳定等待 **`wait_settled`**。
+            - **快车道子代理与软件速查卡**：内置插件子代理 `agents/desktop-operator.md` 与剪映专业版实战速查卡 `skills/computer-use/references/apps/jianying.md`，强化 4 步以上 GUI 任务首轮委派干净上下文 Flash 执行子代理。
+          - **极速 `ui_delta` 闭环、语义宏、Z 轴引导批注与企业级本地安全防线（`v2.6.0` 新增）**：
+            - **动作融合 `ui_delta` + 微决策编排 + 无坐标语义宏**：`desktop_open_app`、`desktop_menu`、`desktop_click_text`、`desktop_act`、`desktop_batch` 默认融合返回 `ui_delta`；`desktop_batch` 支持 `if_text`/`unless_text` 条件守卫、`optional` 容错、`wait_appear_ms` 与 `set_field`；新增无坐标 `{{param}}` 语义宏 **`desktop_routine`**。
+            - **底层感知与稳定性修复**：macOS 零落盘内存 `CGWindowListCreateImage` 截屏（修复 RGBA8 字节序）、O(1) `AXUIElementCopyElementAtPosition` 后台命中加速、显式 `.app`/`.exe` 路径启动与默认高速 JPEG + 256×160 Luma 帧门控。
+            - **Z 轴非侵入引导批注（`desktop_annotate`）与本地安全防线**：支持随窗口平移的高亮/圆圈/指示点/箭头/卡片引导（单击 `Esc` 清除）；新增 **1 秒内双击 `Esc` 全局急停**、底层硬屏蔽 macOS `AXSecureTextField` / Windows `UIA_IsPassword` 密码框子树、凭据自动脱敏、Shell 混淆危险命令拦截、高危确认门控（`confirmation_required`）、PID+启动时间防复用校验（`process_recycled`）、异常拖拽原点回滚与 macOS Carbon TIS / Windows `VkKeyScanExW` 动态国际键盘布局映射。
 
           ### 快速安装与一键升级
           - **已安装 `v2.3.0+` 用户**：直接在 Antigravity 侧边栏打开 **Computer Use 控制台**，点击 **「检查更新」 → 「一键升级至 __TAG__」** 即可自动完成原子热替换并重载服务（也可运行 `run-cli.sh update` / `run-cli.cmd update`）。
@@ -146,14 +147,14 @@ jobs:
           ## English (__TAG__)
 
           ### Key Highlights
-          - **100% Non-Intrusive Silent Background Control (Hard-Locked Zero Focus Theft & Zero User Restriction)**:
-            - Hard-locked silent background execution across all entrypoints: unless the user explicitly sets `COMPUTER_USE_ALLOW_PHYSICAL_MOUSE=1` in the OS environment, `open_app`, `app_bg(..., false)`, `set_foreground(true)`, `drag_dnd`, `system_dnd: true`, `click_text(activate_first=true)`, and `click_menu(activate=true)` all run strictly in silent background mode — never raising windows, never stealing OS focus, never moving the physical mouse, and never restricting the user's concurrent mouse/keyboard work.
-          - **Silent Background Qt Hover Wakeup (`hover` / `move_to`) on macOS**:
-            - Added `post_hover_to_pid`, Rhai `hover(x, y)` / `t.hover(x, y)`, and `desktop_batch` `"hover"` action (mapped to `"move_to"` in policy enforcement): for Qt apps (`is_qt_family`, including Jianying Pro `VideoFusion-macOS` and PyQt), background `move_to`/`hover` and drag starts append a zero-side-effect `ExtraButton4` (`cg_button = 6`) pulse so `QNSView` synthesizes `QHoverEvent(HoverMove)` to reveal hover-only overlays without clicking Left/Right/Middle/Back/Forward or touching the physical cursor.
-          - **Zero-Clipboard Silent Background `paste_text` on macOS**:
-            - When `AXValue` cannot directly write into custom-drawn/Qt/Terminal inputs in background mode, macOS `post_paste_text` now falls back to direct background Unicode event streaming (`post_write_text` via `SLEventPostToPid`, matching Windows) instead of overwriting the user's system clipboard.
-          - **Carries Forward `v2.5.1` Qt Background Engine**:
-            - Zero `(0,0)`/`(84,14)` phantom priming clicks, OCR/coordinate click bypass of outer container `AXPress`, zero-arc straight-line snap drags (`drag` + `hold_end_ms`), and bound-target keyboard leak protection (`[REFUSAL:target_not_found]`).
+          - **End-to-End Fast-Loop Execution & Custom-Canvas Primitives (`v2.7.0`)**:
+            - **Same-PID Floating/Modal Auto-Penetration (`ui_delta.active_modal`)**: Fixes detection of macOS `layer=3..23` floating/modal child dialogs (e.g., Export / Sheet / Subscription dialogs); mutating actions automatically penetrate the topmost modal and embed its `window_id`, live `snapshot_id`/`el_X_Y` tokens, and ~35ms `ocr_preview` directly in `ui_delta`.
+            - **Eliminate Screenshot-Offload Double Round-Trips (1:1 ROI Crop + Inline OCR)**: `desktop_screenshot`, `desktop_batch`, and Rhai `desktop_exec` add window-local **`crop` 1:1 Retina ROI screenshots** (~20KB payloads with offset-aware logical coordinate grids), **`include_ocr` / `ocr_changed_only` / `ocr_region`** inline offline OCR (~30ms, zero image tokens), and optional `save_to`.
+            - **Custom Qt/Canvas Primitives**: Added O(W×H) integral-image dense-patch **`hover_click_emerging`** (ignores thin card hover outlines to click newly revealed icons like `+`), closed-loop local **`scroll_until_text`** (with end-of-scroll early stop), and Luma FrameGate adaptive **`wait_settled`**.
+            - **Fast-Lane Subagent & App Playbook**: Bundles `agents/desktop-operator.md` and `skills/computer-use/references/apps/jianying.md` to route 4+ step GUI flows to clean-context low-latency execution.
+          - **Fused `ui_delta`, Semantic Routines, Z-Ordered Guide Mode & Hardened Safety Gate (`v2.6.0`)**:
+            - Action-fused `ui_delta`, micro-decision `desktop_batch` (`if_text`/`unless_text`/`optional`/`wait_appear_ms`/`set_field`), coordinate-free parameterized **`desktop_routine`** macros, zero-disk macOS RGBA8 CoreGraphics capture, O(1) `AXUIElementCopyElementAtPosition` hit-testing, fast JPEG + 256×160 Luma FrameGate.
+            - Non-intrusive Z-ordered **`desktop_annotate`** overlays (single `Esc` dismisses), global **double-`Esc` emergency stop**, engine-level exclusion of macOS `AXSecureTextField` & Windows `UIA_IsPassword` subtrees, secret redaction, obfuscated shell blocking, high-risk confirmation gates, PID + start-time identity guards (`process_recycled`), origin-rollback drag protection, and dynamic international keyboard layout resolution (Carbon TIS / `VkKeyScanExW`).
 
           ### Quick Install & One-Click Upgrade
           - **Existing `v2.3.0+` Users**: Open the built-in **Computer Use** dashboard in Antigravity's sidebar and click **Check Updates → Upgrade to __TAG__** for atomic in-place hot self-upgrade (or run `run-cli.sh update` / `run-cli.cmd update`).
@@ -162,7 +163,7 @@ jobs:
             - **Windows**: Double-click `install-windows.bat` or run `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`
           EOF
           sed -i "s/__TAG__/${TAG_NAME}/g" release_notes.md
-          REL_TITLE="${TAG_NAME} - 全链路静默后台直控、零物理鼠键限制、Qt 后台悬停唤醒与零剪贴板输入 / Full Silent Background Control, Zero User Restriction, Qt Hover Wakeup & Zero-Clipboard Input"
+          REL_TITLE="${TAG_NAME} - 同进程弹窗自动穿透、ROI 1:1 裁剪与行内 OCR、悬停热点/闭环滚屏原语、快车道子代理与本地安全防线 / Modal Auto-Penetration, ROI Crop + Inline OCR, Hover-Hotspot & Scroll Primitives, Fast-Lane Subagent & Safety Gate"
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" \
               dist/computer-use-plugin.zip \
